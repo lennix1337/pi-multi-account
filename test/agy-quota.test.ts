@@ -284,3 +284,9 @@ test("agyQuotaHoldUntil holds automatic probes until the reset of a window witho
 	assert.equal(agyQuotaHoldUntil(snap(10, 98, now - 1), now), undefined);
 	assert.equal(agyQuotaHoldUntil(undefined, now), undefined);
 });
+
+test("agyQuotaHoldUntil reads the parser's real reset (ms) from an exhausted agy listing", () => {
+	const exhausted = SAMPLE_AGY_QUOTA.replace("Weekly Limit Remaining\t100%", "Weekly Limit Remaining\t2%");
+	assert.equal(agyQuotaHoldUntil(parseAgyQuota(exhausted, NOW), NOW), Date.parse("2026-11-21T14:13:00Z"));
+	assert.equal(agyQuotaHoldUntil(parseAgyQuota(SAMPLE_AGY_QUOTA, NOW), NOW), undefined);
+});

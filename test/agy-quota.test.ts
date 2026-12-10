@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { agyFailureReason, formatAgyQuotaLine, parseAgyQuota, usageFamily } from "../usage.ts";
+import { agyFailureReason, agyQuotaHoldUntil, formatAgyQuotaLine, parseAgyQuota, usageFamily } from "../usage.ts";
 
 const SAMPLE_AGY_QUOTA = [
 	"Gemini Models\tWeekly Limit Remaining\t100%\t2026-11-21T14:13:00Z",
@@ -269,4 +269,18 @@ test("agyFailureReason names AGY_BIN when agy is not on PATH and no binary is co
 	assert.match(agyFailureReason(enoent, undefined), /agy_not_found.*AGY_BIN/);
 	assert.equal(agyFailureReason(enoent, "/x/agy-quota-pc"), "spawn agy ENOENT");
 	assert.equal(agyFailureReason(new Error("boom"), undefined), "boom");
+});
+
+test("agyQuotaHoldUntil holds automatic probes until the reset of a window without quota", () => {
+	const now = 1_000_000;
+	const snap = (used5h: number, used7d: number, reset7d = now + 86_400_000) => ({
+		provider: "agy", family: "agy" as const, fetchedAt: now,
+		primary: { usedPercent: used5h, resetAt: now + 3_600_000, windowSeconds: 18_000 },
+		secondary: { usedPercent: used7d, resetAt: reset7d, windowSeconds: 604_800 },
+	});
+	assert.equal(agyQuotaHoldUntil(snap(10, 98), now), now + 86_400_000);
+	assert.equal(agyQuotaHoldUntil(snap(95, 98), now), now + 86_400_000);
+	assert.equal(agyQuotaHoldUntil(snap(10, 50), now), undefined);
+	assert.equal(agyQuotaHoldUntil(snap(10, 98, now - 1), now), undefined);
+	assert.equal(agyQuotaHoldUntil(undefined, now), undefined);
 });

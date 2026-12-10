@@ -270,6 +270,7 @@ import {
 	ANTHROPIC_API_KEY_BILLING_NOTE,
 	fetchUsageSnapshot,
 	agyFailureReason,
+	agyQuotaHoldUntil,
 	formatAgyQuotaLine,
 	formatResetDuration,
 	formatUsageCompact,
@@ -4714,6 +4715,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		const configuredBin = process.env.AGY_BIN?.trim();
 		if (process.env.PI_OFFLINE === "1" && !configuredBin) return previous;
 		const now = Date.now();
+		if (!force && agyQuotaHoldUntil(previous, now) !== undefined) return previous;
 		if (
 			!force &&
 			((previous && now - previous.fetchedAt < AGY_QUOTA_REFRESH_MS) ||

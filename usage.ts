@@ -223,6 +223,17 @@ export function parseAgyQuota(
 	};
 }
 
+/**
+ * Until when an automatic agy quota probe is pointless: the latest reset among windows with less than
+ * `minLeftPercent` left (agy-worker refuses runs below that). Undefined when agy is usable or the reset passed.
+ */
+export function agyQuotaHoldUntil(snapshot: UsageSnapshot | undefined, now = Date.now(), minLeftPercent = 10): number | undefined {
+	const ends = [snapshot?.primary, snapshot?.secondary]
+		.filter((w): w is UsageWindow => !!w && 100 - w.usedPercent < minLeftPercent && w.resetAt > now)
+		.map((w) => w.resetAt);
+	return ends.length ? Math.max(...ends) : undefined;
+}
+
 /** Failure reason for the agy quota log; a missing binary names the variable that fixes it. */
 export function agyFailureReason(error: unknown, configuredBin: string | undefined): string {
 	const message = error instanceof Error ? error.message : String(error);

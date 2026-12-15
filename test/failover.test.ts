@@ -13845,10 +13845,11 @@ test("the proxy answers a liveness probe and logs only what went wrong, not ever
 	try {
 		await t.fire("session_start");
 		const slot = JSON.parse(readFileSync(MODELS, "utf8")).providers["openai-codex-account-2"];
-		globalThis.fetch = (async () => new Response("{}", { status: 200 })) as typeof fetch;
+		let upstreamStatus = 200;
+		globalThis.fetch = (async () => new Response("{}", { status: upstreamStatus })) as typeof fetch;
 		const port = new URL(slot.baseUrl).port;
 
-		const probe = await callProxy(`http://127.0.0.1:${port}`, "/", {});
+		const probe = await realFetch(`http://127.0.0.1:${port}/`);
 		assert.equal(probe.status, 204);
 		const ok = await callProxy(slot.baseUrl, "/codex/responses", { authorization: `Bearer ${slot.apiKey}` });
 		assert.equal(ok.status, 200);
@@ -13856,6 +13857,14 @@ test("the proxy answers a liveness probe and logs only what went wrong, not ever
 		const kinds = readDebugLog().map((event) => event.kind);
 		assert.equal(kinds.includes("slot_proxy_refused"), false, "the watchdog probe is not a refusal");
 		assert.equal(kinds.includes("slot_proxy_forwarded"), false, "a successful request is not logged");
+
+		upstreamStatus = 429;
+		const limited = await callProxy(slot.baseUrl, "/codex/responses", { authorization: `Bearer ${slot.apiKey}` });
+		assert.equal(limited.status, 429);
+		// The proxy logs after the response finishes, so the client can read it first.
+		const logged = () => readDebugLog().some((event) => event.kind === "slot_proxy_forwarded" && event.status === 429);
+		for (let i = 0; i < 50 && !logged(); i++) await wait(20);
+		assert.ok(logged(), "an upstream error is still logged");
 	} finally {
 		globalThis.fetch = realFetch;
 		await t.fire("session_shutdown");

@@ -9948,7 +9948,7 @@ ${note}` : basePrompt;
 			return;
 		}
 		// external: jarvis-pi-watchdog probes GET / every minute to detect a frozen Pi.
-		if (req.url === "/") {
+		if (req.method === "GET" && req.url === "/") {
 			res.writeHead(204);
 			res.end();
 			return;

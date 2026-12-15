@@ -13831,6 +13831,38 @@ test("the proxy refuses a caller that did not come from a slot we published", as
 	}
 });
 
+test("the proxy answers a liveness probe and logs only what went wrong, not every request", async () => {
+	rmSync(MODELS, { force: true });
+	rmSync(DEBUG_LOG, { force: true });
+	const t = setup({
+		current: { provider: "anthropic", id: "claude-opus-4-8" },
+		accounts: {
+			"openai-codex-account-2": { type: "oauth", access: "c-tok-2", refresh: "c-ref-2" },
+		},
+		config: { debugLog: true },
+	});
+	const realFetch = globalThis.fetch;
+	try {
+		await t.fire("session_start");
+		const slot = JSON.parse(readFileSync(MODELS, "utf8")).providers["openai-codex-account-2"];
+		globalThis.fetch = (async () => new Response("{}", { status: 200 })) as typeof fetch;
+		const port = new URL(slot.baseUrl).port;
+
+		const probe = await callProxy(`http://127.0.0.1:${port}`, "/", {});
+		assert.equal(probe.status, 204);
+		const ok = await callProxy(slot.baseUrl, "/codex/responses", { authorization: `Bearer ${slot.apiKey}` });
+		assert.equal(ok.status, 200);
+
+		const kinds = readDebugLog().map((event) => event.kind);
+		assert.equal(kinds.includes("slot_proxy_refused"), false, "the watchdog probe is not a refusal");
+		assert.equal(kinds.includes("slot_proxy_forwarded"), false, "a successful request is not logged");
+	} finally {
+		globalThis.fetch = realFetch;
+		await t.fire("session_shutdown");
+		rmSync(MODELS, { force: true });
+	}
+});
+
 test("the proxy refuses a WebSocket upgrade so Pi falls back to SSE without a wasted round trip", async () => {
 	// external: Pi Codex transport tries WebSocket before POSTing to SSE.
 	rmSync(MODELS, { force: true });

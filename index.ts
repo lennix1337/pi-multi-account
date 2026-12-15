@@ -9947,6 +9947,12 @@ ${note}` : basePrompt;
 			res.end(JSON.stringify({ error: { message: "this route serves HTTP only" } }));
 			return;
 		}
+		// external: jarvis-pi-watchdog probes GET / every minute to detect a frozen Pi.
+		if (req.url === "/") {
+			res.writeHead(204);
+			res.end();
+			return;
+		}
 		const parsed = parseProxyPath(req.url ?? "");
 		const presentedEntry = parsed ? readAuthFile()[parsed.slotId] : undefined;
 		const presentedSecret = presentedEntry?.type === "oauth" ? presentedEntry.access :
@@ -10021,7 +10027,7 @@ ${note}` : basePrompt;
 			} else {
 				res.end();
 			}
-			if (!upstreamAbort.signal.aborted) logEvent("slot_proxy_forwarded", {
+			if (!upstreamAbort.signal.aborted && upstream.status >= 400) logEvent("slot_proxy_forwarded", {
 				slot: verdict.route.slotId,
 				status: upstream.status,
 			});

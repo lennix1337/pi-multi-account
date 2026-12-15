@@ -344,6 +344,7 @@ type ProviderFailoverConfig = {
 	// external: Pi merges provider registrations, preserving auth and OAuth configuration.
 	onlyActive?: boolean;
 	neverFailoverProviders?: string[];
+	stayInFamily?: string[];
 	providerOrder?: ProviderFamily[];
 	providerPriority?: string[];
 	cooldownMs?: number;
@@ -404,6 +405,7 @@ type RuntimeConfig = Required<
 		| "childProxy"
 		| "onlyActive"
 		| "neverFailoverProviders"
+		| "stayInFamily"
 		| "providerOrder"
 		| "providerPriority"
 		| "cooldownMs"
@@ -1366,6 +1368,7 @@ const DEFAULT_CONFIG: ProviderFailoverConfig = {
 	includeCursor: true,
 	childProxy: true,
 	neverFailoverProviders: [],
+	stayInFamily: [],
 	providerOrder: DEFAULT_PROVIDER_ORDER,
 	providerPriority: DEFAULT_PROVIDER_PRIORITY,
 	cooldownMs: DEFAULT_COOLDOWN_MS,
@@ -1498,6 +1501,7 @@ function normalizeConfig(raw: ProviderFailoverConfig): RuntimeConfig {
 		childProxy: raw.childProxy ?? true,
 		onlyActive: raw.onlyActive ?? false,
 		neverFailoverProviders: stringArray(raw.neverFailoverProviders),
+		stayInFamily: stringArray(raw.stayInFamily),
 		providerOrder: order.filter(
 			(f): f is ProviderFamily =>
 				f === "anthropic" ||
@@ -5805,11 +5809,14 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		type Scored = ScoredRouteCandidate<any>;
 		const scored: Scored[] = [];
 		const seen = new Set<string>();
+		const currentGroupId = currentModel?.provider ? accountGroup(currentModel.provider, config.qwenProvider) : undefined;
+		const lockedGroup = currentGroupId && config.stayInFamily.includes(currentGroupId) ? currentGroupId : undefined;
 
 		for (let i = 0; i < fallbacks.length; i++) {
 			let models = resolveTargets(ctx, fallbacks[i], currentModel, false, options.ignoreSavedDefault === true).filter(
 				(model: any) =>
 					!options.excludeProviders?.has(model.provider) &&
+					(!lockedGroup || accountGroup(model.provider, config.qwenProvider) === lockedGroup) &&
 					!isInvalidated(model.provider) &&
 					providerHasUsableAuth(ctx, model.provider),
 			);

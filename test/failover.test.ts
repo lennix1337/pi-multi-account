@@ -1910,6 +1910,19 @@ test("cross-family failover picks the target provider's default model, not the s
 	assert.deepEqual(t.rec.setModels, ["openai-codex/gpt-5.5"]);
 });
 
+test("stayInFamily keeps a limited Claude session on Claude accounts and never hands it to Codex", async () => {
+	const t = setup({
+		accounts: {
+			anthropic: { type: "oauth", access: "a", refresh: "ar" },
+			"openai-codex": { type: "oauth", access: "c", refresh: "cr", accountId: "codex-1" },
+		},
+		current: { provider: "anthropic", id: "claude-opus-4-8" },
+		config: { stayInFamily: ["anthropic"] },
+	});
+	await finishError(t, "anthropic", "claude-opus-4-8", "429 rate_limit_error");
+	assert.deepEqual(t.rec.setModels, [], "the session waits for its own family instead of switching");
+});
+
 test("Anthropic third-party extra-usage 400 is a limit, not a request bug", async () => {
 	const t = setup({
 		current: { provider: "anthropic", id: "claude-opus-4-8" },

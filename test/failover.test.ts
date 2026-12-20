@@ -29,6 +29,7 @@ function usesModernAgentContext(version: string): boolean {
 
 const AGENT_DIR = mkdtempSync(join(tmpdir(), "pmacct-test-"));
 process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
+delete process.env.AGY_BIN;
 const SLOT_PROXY_PORT_POOL = await Promise.all(
 	Array.from({ length: 1024 }, async () => {
 		const server = createServer();

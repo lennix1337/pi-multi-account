@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Dead held-message queue removed
+
+- The in-memory queue for messages typed while every account cools, its wake timer, the `Queued user messages` line in `/multi-account status`, and the held-message note on `/multi-account stop` are gone. Nothing could add to the queue since the `input` handler began leaving the message in Pi's transcript, so no behaviour changes. The `held_messages_returned`, `queued_input_*` and `compaction_allowed_over_queue` log events are no longer written.
+
 ### Expired OAuth tokens and remote re-login coordination
 
 - `OAuth access token has expired` errors now trigger forced OAuth refresh before failing over or cooling down. A working refresh token recovers on the same account; a permanently rejected refresh token (`invalid_grant`, `revoked`, `refresh_token_reused`) immediately invalidates the slot instead of looping every minute.

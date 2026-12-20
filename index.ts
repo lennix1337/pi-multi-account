@@ -845,7 +845,6 @@ const USAGE_UNTRUSTED_MS = 30 * 60 * 1000;
 const SESSION_LIMIT_FLOOR_MS = 5 * 60 * 1000;
 const AUTH_CHANGE_POLL_MS = 5000;
 const PENDING_POLL_MS = 60 * 1000;
-const QUEUE_FLUSH_SOON_MS = 10 * 1000;
 const ANTI_PINGPONG_MS = 60 * 1000;
 const VERSION = "1.24.0";
 function sourceFingerprint(): string {
@@ -3529,10 +3528,8 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	let autoContinuesThisPrompt = 0;
 	let pendingResumeHops = 0;
 	let pendingWakeBackoffMs = MIN_PENDING_WAKE_MS;
-	let queuedWakeBackoffMs = AUTH_CHANGE_POLL_MS;
 	let chainEpoch = 0;
 	let pendingWakeTimer: ReturnType<typeof setTimeout> | undefined;
-	let queuedInputWakeTimer: ReturnType<typeof setTimeout> | undefined;
 	let usageStatusTimer: ReturnType<typeof setInterval> | undefined;
 	let usageTelemetryUnsaved = false;
 	type PendingResumeMode = "auto-continue" | "quota-recovery";
@@ -3555,7 +3552,6 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	let requestSignalSeen = false;
 	let successSignalSeen = false;
 
-	const queuedUserInputs: Array<{ text: string; images?: any[] }> = [];
 	let continuationDispatchedForAgentTurn = false;
 	let userAbortedChain = false;
 	let lastLeftProvider: string | undefined;
@@ -5121,10 +5117,6 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			const wake = nextPendingWakeDelayMs();
 			if (wake !== undefined)
 				parts.push(`auto-resume check in ~${formatDelay(wake)}`);
-		} else if (queuedUserInputs.length > 0) {
-			const wake = nextModelAvailabilityDelayMs(ctx);
-			if (wake !== undefined)
-				parts.push(`queued input send in ~${formatDelay(wake)}`);
 		}
 		return parts.join(" · ");
 	}
@@ -7400,12 +7392,7 @@ ${note}` : basePrompt;
 		expectingInjectedContinuation = false;
 		startFreshFailoverChain();
 		clearPendingContinuation();
-		if (queuedInputWakeTimer) {
-			clearTimeout(queuedInputWakeTimer);
-			queuedInputWakeTimer = undefined;
-		}
 		clearProgressWatchdog();
-		const heldNote = takeHeldMessagesNote();
 		logEvent("governor_stopped", {
 			reason,
 			actionsSinceRequest,
@@ -7415,26 +7402,11 @@ ${note}` : basePrompt;
 			ctx?.ui?.notify?.(
 				`pi-multi-account [v${VERSION}]: automatic failover has STOPPED itself — ${reason}. ` +
 					"Nothing is retrying in the background any more. Run /multi-account status to see when an account recovers, " +
-					"/multi-account next to pick one by hand, or just send a message: your next message re-enables everything." +
-					heldNote,
+					"/multi-account next to pick one by hand, or just send a message: your next message re-enables everything.",
 				"error",
 			);
 		} catch {
 		}
-	}
-
-	function takeHeldMessagesNote(): string {
-		const held = queuedUserInputs
-			.splice(0)
-			.map((input) => input.text)
-			.filter((text) => text.trim().length > 0);
-		if (held.length === 0) return "";
-		logEvent("held_messages_returned", { count: held.length });
-		const what = held.length === 1 ? "message was" : `${held.length} messages were`;
-		const which = held.length === 1 ? "it is" : "they are";
-		return ` Your held ${what} not sent — here ${which}, to re-send: ${held
-			.map((text) => JSON.stringify(text.slice(0, 200)))
-			.join(" · ")}`;
 	}
 
 	function allowAction(kind: string, ctx: any): boolean {
@@ -7987,15 +7959,6 @@ ${note}` : basePrompt;
 	}
 
 
-	function clearQueuedInputs() {
-		queuedWakeBackoffMs = AUTH_CHANGE_POLL_MS;
-		if (queuedInputWakeTimer) {
-			clearTimeout(queuedInputWakeTimer);
-			queuedInputWakeTimer = undefined;
-		}
-		queuedUserInputs.length = 0;
-	}
-
 	function nextModelAvailabilityDelayMs(ctx: any): number | undefined {
 		const candidates = findFallbackModels(ctx, ctx.model, {
 			includeCurrent: true,
@@ -8016,107 +7979,6 @@ ${note}` : basePrompt;
 		if (!input.images?.length) return input.text;
 		return [{ type: "text", text: input.text }, ...input.images];
 	}
-
-	function scheduleQueuedInputWake(ctx: any) {
-		if (queuedInputWakeTimer) clearTimeout(queuedInputWakeTimer);
-		if (
-			governorStopped() ||
-			queuedUserInputs.length === 0 ||
-			userAbortedChain ||
-			!automaticFailoverEnabled()
-		) {
-			queuedInputWakeTimer = undefined;
-			return;
-		}
-		const availabilityDelay = nextModelAvailabilityDelayMs(ctx);
-		if (availabilityDelay === undefined) {
-			queuedInputWakeTimer = undefined;
-			return;
-		}
-		const delay = Math.min(
-			availabilityDelay,
-			Math.max(AUTH_CHANGE_POLL_MS, queuedWakeBackoffMs),
-		);
-		queuedWakeBackoffMs = Math.min(
-			config.pendingPollMs,
-			Math.max(AUTH_CHANGE_POLL_MS, queuedWakeBackoffMs * 2),
-		);
-		const epoch = chainEpoch;
-		queuedInputWakeTimer = setTimeout(() => {
-			queuedInputWakeTimer = undefined;
-			if (epoch !== chainEpoch) return;
-			runBackground("queued input resume", ctx, () =>
-				attemptQueuedInputResume(ctx),
-			);
-		}, delay);
-		queuedInputWakeTimer.unref?.();
-	}
-
-	async function attemptQueuedInputResume(ctx: any) {
-		const epoch = chainEpoch;
-		if (
-			queuedUserInputs.length === 0 ||
-			userAbortedChain ||
-			!automaticFailoverEnabled()
-		)
-			return;
-		if (!ctx.isIdle()) {
-			scheduleQueuedInputWake(ctx);
-			return;
-		}
-		reconcileCooldownsFromUsage(ctx);
-		const ready = await ensureReadyModel(
-			ctx,
-			"queued input: account became available",
-		);
-		if (epoch !== chainEpoch) return;
-		if (!ready) {
-			scheduleQueuedInputWake(ctx);
-			return;
-		}
-		if (!allowAction("send a held message", ctx)) return;
-		const count = queuedUserInputs.length;
-		if (queuedInputWakeTimer) {
-			clearTimeout(queuedInputWakeTimer);
-			queuedInputWakeTimer = undefined;
-		}
-		logEvent("queued_input_flush_started", {
-			count,
-			provider: ctx.model?.provider,
-			model: ctx.model?.id,
-		});
-		while (queuedUserInputs.length > 0) {
-			const input = queuedUserInputs[0];
-			// external: Pi accepts follow-up messages while idle or streaming.
-			try {
-				await pi.sendUserMessage(queuedInputContent(input), { deliverAs: "followUp" });
-				queuedUserInputs.shift();
-			} catch (error) {
-				logEvent("queued_input_dispatch_failed", {
-					remaining: queuedUserInputs.length,
-					error: String(error).slice(0, 200),
-				});
-				scheduleQueuedInputWake(ctx);
-				ctx.ui.notify(
-					"Provider failover: the selected account is ready, but Pi did not accept the held message yet; it remains queued and will retry automatically.",
-					"warning",
-				);
-				return;
-			}
-		}
-		logEvent("queued_input_flushed", { count });
-		ctx.ui.notify(
-			`Provider failover: resumed ${count} queued message(s) on ${ctx.model.provider}/${ctx.model.id}.`,
-			"info",
-		);
-	}
-
-	async function resumeQueuedInputsAfterManualSwitch(ctx: any, switched: boolean) {
-		if (!switched || queuedUserInputs.length === 0) return;
-		userAbortedChain = false;
-		await attemptQueuedInputResume(ctx);
-	}
-
 
 	function isAuthError(text: string) {
 		if (!text.trim()) return false;
@@ -8609,7 +8471,6 @@ ${note}` : basePrompt;
 			startFreshFailoverChain();
 			userAbortedChain = false;
 			clearPendingContinuation();
-			clearQueuedInputs();
 			persistedState = {
 				stateVersion: STATE_VERSION,
 				exhaustedUntilByProvider: {},
@@ -8648,7 +8509,6 @@ ${note}` : basePrompt;
 			usageByProvider.clear();
 			usageErrors.clear();
 			clearPendingContinuation();
-			clearQueuedInputs();
 			exhaustedUntilByModel.clear();
 			persistedState = {
 				stateVersion: STATE_VERSION,
@@ -8800,7 +8660,6 @@ ${note}` : basePrompt;
 			currentPromptSwitch = undefined;
 			if (switched) {
 				announceManualChoice(ctx);
-				await resumeQueuedInputsAfterManualSwitch(ctx, true);
 			} else {
 				ctx.ui.notify(
 					`pi-multi-account: could not switch to "${target}"`,
@@ -8864,7 +8723,6 @@ ${note}` : basePrompt;
 					`pi-multi-account: already on the best available account (${ctx.model.provider}/${ctx.model.id})`,
 					"info",
 				);
-				await resumeQueuedInputsAfterManualSwitch(ctx, true);
 				return;
 			}
 			currentPromptSwitch = undefined;
@@ -8879,7 +8737,6 @@ ${note}` : basePrompt;
 			currentPromptSwitch = undefined;
 			if (switched) {
 				announceManualChoice(ctx);
-				await resumeQueuedInputsAfterManualSwitch(ctx, true);
 				if (!verified)
 					ctx.ui.notify(
 						`pi-multi-account: no account confirmed availability — ${ctx.model?.provider} has no quota endpoint to check, so this is an unverified guess. Everything measurable is spent.`,
@@ -8993,7 +8850,6 @@ ${note}` : basePrompt;
 				currentPromptSwitch = undefined;
 				if (switched) {
 					announceManualChoice(ctx);
-					await resumeQueuedInputsAfterManualSwitch(ctx, true);
 				}
 			}
 			return;
@@ -9007,12 +8863,10 @@ ${note}` : basePrompt;
 			watchdogAborting = false;
 			expectingInjectedContinuation = false;
 			clearPendingContinuation();
-			const heldNote = takeHeldMessagesNote();
-			clearQueuedInputs();
 			endResumeWatch();
 			ctx.abort();
 			ctx.ui.notify(
-				`pi-multi-account: automatic failover/resume stopped for the current task.${heldNote}`,
+				"pi-multi-account: automatic failover/resume stopped for the current task.",
 				"info",
 			);
 			return;
@@ -9074,7 +8928,6 @@ ${note}` : basePrompt;
 				`Invalidated (need re-login): ${invalids.length ? invalids.join(", ") : "none"}`,
 				`Continuation: immediate ${config.autoContinue ? "ON" : "OFF"} · after all-account quota recovery ${config.resumeAfterAllAccountsRecover ? "ON" : "OFF"}`,
 				`Pending auto-resume: ${hasPendingResume() ? `yes (${pendingResume?.mode ?? "unknown"}; reason: ${pendingResume?.reason ?? "unknown"})` : "none"}`,
-				`Queued user messages: ${queuedUserInputs.length}`,
 				`Resume watchdog: ${activeResumeWatch ? `watching${toolInFlight ? " · tool running" : ""}` : "idle"} · auto-recover ${config.autoRecoverStuck ? "ON" : "OFF"}`,
 				`Compaction routing: ${config.routeCompactionToHealthyAccount ? "to healthy account" : "off"}${compactionRoutedNote ? ` (last: ${compactionRoutedNote})` : ""}${lastContextOverflowAt ? ` · last overflow ${formatUntil(lastContextOverflowAt)}` : ""}`,
 				`Auto-continue breaker: ${isBreakerOpen() ? `OPEN — advisory mode until ${formatUntil(breakerOpenUntil)} (manual switching; /multi-account reset to re-enable)` : `closed${recoveryFailures ? ` (${recoveryFailures}/${BREAKER_FAILURE_THRESHOLD} recent failures)` : ""}`}`,
@@ -9601,12 +9454,6 @@ ${note}` : basePrompt;
 			});
 			return;
 		}
-		if (queuedUserInputs.length > 0) {
-			logEvent("compaction_continue_skipped", {
-				reason: "held user input will resume after compaction",
-			});
-			return;
-		}
 		if (ctx?.hasPendingMessages?.()) {
 			logEvent("compaction_continue_skipped", {
 				reason: "another message is already queued after context-guard compaction",
@@ -9800,7 +9647,6 @@ ${note}` : basePrompt;
 		pendingWakeTimer = undefined;
 		clearUsageStatusTimer();
 		endResumeWatch();
-		clearQueuedInputs();
 	}
 
 	function prepareSharedRoutes(slotIds: readonly string[], port: number): boolean {
@@ -10641,7 +10487,6 @@ ${note}` : basePrompt;
 		breakerOpenUntil = 0;
 		responseCooldownHints.clear();
 		handledAssistantErrors.clear();
-		clearQueuedInputs();
 		logEvent("session_start", {
 			session: sessionInstanceId,
 			version: VERSION,
@@ -10689,7 +10534,6 @@ ${note}` : basePrompt;
 			clearTimeout(pendingWakeTimer);
 			pendingWakeTimer = undefined;
 		}
-		clearQueuedInputs();
 		if (!subagentChild) clearPendingContinuation();
 		flushUsageTelemetry();
 		clearUsageStatusTimer();
@@ -10720,16 +10564,6 @@ ${note}` : basePrompt;
 		const result = await runHealthyCompaction(event, ctx);
 		if (result !== undefined) return result;
 		// external: Pi default compaction uses the active account without a timeout.
-		if (queuedUserInputs.length > 0) {
-			const flushDelay = nextModelAvailabilityDelayMs(ctx);
-			if (flushDelay !== undefined && flushDelay <= QUEUE_FLUSH_SOON_MS) {
-				return { cancel: true, reason: "compaction cancelled: failover queue must flush" };
-			}
-			logEvent("compaction_allowed_over_queue", {
-				queued: queuedUserInputs.length,
-				flushDelayMs: flushDelay ?? null,
-			});
-		}
 		if (
 			config.routeCompactionToHealthyAccount &&
 			(!isCurrentModelReady(ctx) ||
@@ -10754,10 +10588,6 @@ ${note}` : basePrompt;
 				ctx,
 			);
 		}
-		if (queuedUserInputs.length === 0) return;
-		runBackground("post-compaction queued flush", ctx, () =>
-			attemptQueuedInputResume(ctx),
-		);
 	});
 
 	for (const evt of [
@@ -11015,11 +10845,6 @@ ${note}` : basePrompt;
 		pendingWarmupUpgrade = undefined;
 		rememberUserModel(model);
 		claimUserControl("manual model selection", true);
-		if (queuedUserInputs.length > 0) {
-			runBackground("manual model selection queued input resume", ctx, () =>
-				attemptQueuedInputResume(ctx),
-			);
-		}
 	});
 
 	safeOn("after_provider_response", (event, ctx) => {

@@ -7,8 +7,6 @@ import {
 	parseAnthropicUsageBody,
 	parseCodexUsageBody,
 	parseXaiUsageBody,
-	parseZaiCodingCnUsageBody,
-	ZAI_CODING_CN_USAGE_URL,
 	usageFamily,
 	xaiHostClientVersion,
 	xaiUserIdFromAccessToken,

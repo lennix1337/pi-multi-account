@@ -175,18 +175,6 @@ export async function setupCursorSubscription(
 	return proxyPort;
 }
 
-/**
- * Controller tasks are not Pi sessions, so the normal session_shutdown hook cannot clean their
- * Cursor conversation state. The native controller provider calls this after each task request;
- * the callback is deliberately a no-op when the optional Cursor provider is absent.
- */
-export function cleanupCursorControllerSession(sessionId: string): void {
-	try {
-		indexMod?.cleanupControllerSession?.(sessionId);
-	} catch {
-	}
-}
-
 export async function refreshCursorCredentials(
 	refreshToken: string,
 ): Promise<{ access: string; refresh: string; expires: number }> {

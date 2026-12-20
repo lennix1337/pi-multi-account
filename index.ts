@@ -843,7 +843,6 @@ const MIN_PENDING_WAKE_MS = 1000;
 const LIMIT_STREAK_WINDOW_MS = 15 * 60 * 1000;
 const USAGE_UNTRUSTED_MS = 30 * 60 * 1000;
 const SESSION_LIMIT_FLOOR_MS = 5 * 60 * 1000;
-const AUTH_CHANGE_POLL_MS = 5000;
 const PENDING_POLL_MS = 60 * 1000;
 const ANTI_PINGPONG_MS = 60 * 1000;
 const VERSION = "1.24.0";
@@ -6602,11 +6601,6 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		}
 	}
 
-	function isContextOverflowError(text: string): boolean {
-		if (!text.trim()) return false;
-		return patternMatch(text, DEFAULT_IGNORE_PATTERNS);
-	}
-
 	function isBreakerOpen(): boolean {
 		return breakerOpenUntil > Date.now();
 	}
@@ -6859,20 +6853,6 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 					model.id === ctx.model?.id
 				),
 		);
-	}
-
-	function cursorFamilyProviderIds(ctx: any, extra?: string): Set<string> {
-		const ids = new Set<string>();
-		if (extra && isCursorProviderId(extra)) ids.add(extra);
-		for (const model of ctx?.modelRegistry?.getAll?.() ?? []) {
-			if (
-				typeof model?.provider === "string" &&
-				isCursorProviderId(model.provider)
-			) {
-				ids.add(model.provider);
-			}
-		}
-		return ids;
 	}
 
 	async function runHealthyCompaction(
@@ -7978,30 +7958,6 @@ ${note}` : basePrompt;
 	function queuedInputContent(input: { text: string; images?: any[] }) {
 		if (!input.images?.length) return input.text;
 		return [{ type: "text", text: input.text }, ...input.images];
-	}
-
-	function isAuthError(text: string) {
-		if (!text.trim()) return false;
-		if (patternMatch(text, config.ignoreErrorPatterns)) return false;
-		return patternMatch(text, config.authErrorPatterns);
-	}
-
-	function isLimitError(text: string) {
-		if (!text.trim()) return false;
-		if (patternMatch(text, config.ignoreErrorPatterns)) return false;
-		return patternMatch(text, config.limitErrorPatterns);
-	}
-
-	function isTransientError(text: string) {
-		if (!text.trim()) return false;
-		if (patternMatch(text, config.ignoreErrorPatterns)) return false;
-		return patternMatch(text, config.transientErrorPatterns);
-	}
-
-	function isModelError(text: string) {
-		if (!text.trim()) return false;
-		if (patternMatch(text, config.ignoreErrorPatterns)) return false;
-		return patternMatch(text, config.modelErrorPatterns);
 	}
 
 	function assistantErrorText(message: any) {

@@ -8,6 +8,7 @@ import {
 	type AutomaticRecoveryLease,
 	type RecoveryCategory,
 } from "./recovery-safety.ts";
+import { createResumeWatchdog } from "./resume-watchdog.ts";
 import { mutateProxyAuth } from "./auth-file-transaction.ts";
 import { anthropicLoginProvider } from "./anthropic-login.ts";
 import { commandArgumentsProblem } from "./command-arguments.ts";
@@ -37,7 +38,7 @@ import { dirname, join } from "node:path";
 import { getModel as getHostModel } from "@earendil-works/pi-ai/compat";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	CURSOR_BASE,
 	CURSOR_PROXY_PLACEHOLDER_KEY,
@@ -876,8 +877,6 @@ const MAX_SAME_KEY_AUTH_FAILURES = 3;
 
 const RESUME_IDLE_TIMEOUT_MS = 90 * 1000;
 const STUCK_WATCHDOG_MS = 180 * 1000;
-const STUCK_REMINDER_MS = 120 * 1000;
-const ABORT_REPORT_GRACE_WINDOWS = 4;
 // external: large Opus summaries can take more than three minutes.
 const COMPACTION_WATCHDOG_MS = 8 * 60 * 1000;
 const COMPACTION_MAX_ATTEMPTS = 3;
@@ -3568,21 +3567,14 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	let lastObservedModelKey: string | undefined;
 	let lastObservedThinkingLevel: ReasoningLevel | undefined;
 	let pendingModelThinkingChange: ThinkingChangeEvidence | undefined;
-	let activeResumeWatch: symbol | undefined;
-	let progressWatchdogTimer: ReturnType<typeof setTimeout> | undefined;
-	let watchdogCtx: any;
-	let lastResumeProgressAt = 0;
-	let stuckReminders = 0;
 	// external: Pi versions through 0.84.2 persist model switches as the global default.
 	let pendingSettingsCheck = false;
 	let contractDriftAnnounced = false;
 	let lastContractVerdicts: ShapeVerdict[] = [];
 
-	let watchdogAborting = false;
 	let userPromptStartsTurn = false;
 	let exhaustedGateAborting = false;
 	let exhaustedGateNoticeKey: string | undefined;
-	let toolInFlight = 0;
 	let expectingInjectedContinuation = false;
 	let lastContextOverflowAt = 0;
 	let compactionRoutedNote: string | undefined;
@@ -6672,124 +6664,40 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		}
 	}
 
-	function clearProgressWatchdog() {
-		if (progressWatchdogTimer) {
-			clearTimeout(progressWatchdogTimer);
-			progressWatchdogTimer = undefined;
-		}
-	}
-
-	function armStuckWatchdog() {
-		clearProgressWatchdog();
-		if (!activeResumeWatch || !automaticFailoverEnabled()) return;
-		progressWatchdogTimer = setTimeout(
-			onResumeStuck,
-			Math.max(25, config.stuckWatchdogMs),
-		);
-		progressWatchdogTimer.unref?.();
-	}
-
-	function noteResumeProgress() {
-		if (!activeResumeWatch) return;
-		lastResumeProgressAt = Date.now();
-		stuckReminders = 0;
-		armStuckWatchdog();
-	}
-
-	function beginResumeWatch(ctx: any): () => void {
-		const owner = Symbol("resume watch");
-		activeResumeWatch = owner;
-		watchdogCtx = ctx;
-		lastResumeProgressAt = Date.now();
-		stuckReminders = 0;
-		toolInFlight = 0;
-		armStuckWatchdog();
-		return () => {
-			if (activeResumeWatch === owner) endResumeWatch();
-		};
-	}
-
-	function endResumeWatch() {
-		activeResumeWatch = undefined;
-		watchdogCtx = undefined;
-		stuckReminders = 0;
-		toolInFlight = 0;
-		clearProgressWatchdog();
-	}
-
-	function onResumeStuck() {
-		progressWatchdogTimer = undefined;
-		if (!activeResumeWatch) return;
-		// external: An uncaught timer callback exception can terminate the Pi process.
-		try {
-			const ctx = watchdogCtx;
-			if (toolInFlight > 0) {
-				armStuckWatchdog();
+	const resumeWatchdog = createResumeWatchdog<ExtensionContext>({
+		enabled: automaticFailoverEnabled,
+		delayMs: () => config.stuckWatchdogMs,
+		autoRecover: () => config.autoRecoverStuck !== false,
+		unanswered: (silentMs) => logEvent("resume_abort_unanswered", { silentMs }),
+		abortFailed: (error) => logEvent("resume_abort_failed", { error: String(error) }),
+		failed: (ctx, error) => reportExtensionError("resume watchdog", error, ctx),
+		stuck(ctx, silentMs, action) {
+			const where = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "the active account";
+			if (action !== "abort_failed") {
+				logEvent("resume_stuck", { model: where, silentMs, action });
+				noteRecoveryFailure(ctx);
+			}
+			if (action === "auto_cancel") {
+				ctx.ui.notify(
+					`Provider retry [v${VERSION}]: the resumed turn on ${where} has been silent for ${formatDelay(silentMs)} — auto-cancelling this attempt; bounded recovery stays on the SAME provider and model. (/multi-account stop to cancel, /multi-account status to inspect.)`,
+					"warning",
+				);
 				return;
 			}
-			const previousAbortUnanswered = watchdogAborting;
-			if (previousAbortUnanswered) {
-				watchdogAborting = false;
-				logEvent("resume_abort_unanswered", { silentMs: Date.now() - lastResumeProgressAt });
-			}
-			const silentMs = Date.now() - lastResumeProgressAt;
-			const where = ctx?.model
-				? `${ctx.model.provider}/${ctx.model.id}`
-				: "the active account";
-			logEvent("resume_stuck", {
-				model: where,
-				silentMs,
-				action: config.autoRecoverStuck !== false ? "auto_cancel" : "notify",
-			});
 			let recovery = "";
 			try {
 				const status = nextRecoveryStatus(ctx);
 				if (status) recovery = ` (next recovery ${status})`;
-			} catch {
+			} catch (error) {
+				reportExtensionError("watchdog recovery status", error, ctx);
 			}
-
-			noteRecoveryFailure(ctx);
-			if (
-				config.autoRecoverStuck !== false &&
-				!previousAbortUnanswered &&
-				typeof ctx?.abort === "function"
-			) {
-				ctx?.ui?.notify?.(
-					`Provider retry [v${VERSION}]: the resumed turn on ${where} has been silent for ${formatDelay(silentMs)} — auto-cancelling this attempt; bounded recovery stays on the SAME provider and model. (/multi-account stop to cancel, /multi-account status to inspect.)`,
-					"warning",
-				);
-				watchdogAborting = true;
-				try {
-					ctx.abort();
-				} catch {
-					watchdogAborting = false;
-				}
-				if (watchdogAborting) {
-					progressWatchdogTimer = setTimeout(
-						onResumeStuck,
-						Math.max(25, config.stuckWatchdogMs) * ABORT_REPORT_GRACE_WINDOWS,
-					);
-					progressWatchdogTimer.unref?.();
-					return;
-				}
-			}
-
-			ctx?.ui?.notify?.(
+			ctx.ui.notify(
 				`Provider failover: the resumed turn on ${where} has shown no activity for ${formatDelay(silentMs)} and looks stuck${recovery}. ` +
-					"Press Esc to cancel it, then /multi-account next to rotate, or /compact to shrink the context.",
+				"Press Esc to cancel it, then /multi-account next to rotate, or /compact to shrink the context.",
 				"warning",
 			);
-			stuckReminders++;
-			if (stuckReminders < 5 && activeResumeWatch) {
-				progressWatchdogTimer = setTimeout(
-					onResumeStuck,
-					Math.max(25, STUCK_REMINDER_MS),
-				);
-				progressWatchdogTimer.unref?.();
-			}
-		} catch {
-		}
-	}
+		},
+	});
 
 	type CompactFn = (
 		preparation: unknown,
@@ -7185,7 +7093,7 @@ ${note}` : basePrompt;
 		}
 		if (sessionClosed || userAbortedChain || ctx.signal?.aborted) return false;
 		if (resumeEpoch !== chainEpoch) return false;
-		const stopResumeWatch = beginResumeWatch(ctx);
+		const stopResumeWatch = resumeWatchdog.begin(ctx);
 		logEvent("resume_start", {
 			session: sessionInstanceId,
 			model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown",
@@ -7204,7 +7112,7 @@ ${note}` : basePrompt;
 			if (resumeEpoch !== chainEpoch) return false;
 			const text = String(error);
 			if (
-				watchdogAborting ||
+				resumeWatchdog.state.phase === "awaiting-abort" ||
 				resumeEpoch !== chainEpoch ||
 				userAbortedChain ||
 				ctx.signal?.aborted ||
@@ -7368,11 +7276,10 @@ ${note}` : basePrompt;
 		chainEpoch++;
 		userAbortedChain = true;
 		currentPromptSwitch = undefined;
-		watchdogAborting = false;
 		expectingInjectedContinuation = false;
 		startFreshFailoverChain();
 		clearPendingContinuation();
-		clearProgressWatchdog();
+		resumeWatchdog.stop();
 		logEvent("governor_stopped", {
 			reason,
 			actionsSinceRequest,
@@ -7507,7 +7414,7 @@ ${note}` : basePrompt;
 		currentPromptSwitch = undefined;
 		continuationDispatchedForAgentTurn = false;
 		expectingInjectedContinuation = false;
-		endResumeWatch();
+		resumeWatchdog.stop();
 		if (hasPendingResume()) clearPendingContinuation();
 		logEvent("user_control_claimed", { session: sessionInstanceId, reason, epoch: chainEpoch });
 	}
@@ -7890,7 +7797,7 @@ ${note}` : basePrompt;
 	) {
 		const cursorStall = isCursorProviderId(failedModel.provider) && isCursorUpstreamStall(errorText);
 		const failures = cursorStall ? noteCursorStallFailure(failedModel) : noteTransientFailure(failedModel);
-		if (continuationDispatchedForAgentTurn || activeResumeWatch) noteRecoveryFailure(ctx);
+		if (continuationDispatchedForAgentTurn || resumeWatchdog.state.phase !== "idle") noteRecoveryFailure(ctx);
 		currentPromptSwitch = undefined;
 		clearPendingContinuation();
 		if (cursorStall) logEvent("cursor_upstream_stall", {
@@ -8457,7 +8364,7 @@ ${note}` : basePrompt;
 			userAbortedChain = false;
 			recoveryFailures = 0;
 			breakerOpenUntil = 0;
-			watchdogAborting = false;
+			resumeWatchdog.stop();
 			expectingInjectedContinuation = false;
 			authFailures.clear();
 			responseCooldownHints.clear();
@@ -8816,10 +8723,9 @@ ${note}` : basePrompt;
 			resetGovernor();
 			startFreshFailoverChain();
 			currentPromptSwitch = undefined;
-			watchdogAborting = false;
 			expectingInjectedContinuation = false;
 			clearPendingContinuation();
-			endResumeWatch();
+			resumeWatchdog.stop();
 			ctx.abort();
 			ctx.ui.notify(
 				"pi-multi-account: automatic failover/resume stopped for the current task.",
@@ -8829,7 +8735,10 @@ ${note}` : basePrompt;
 		}
 		if (command === "enable" || command === "disable") {
 			config = { ...config, enabled: command === "enable" };
-			if (!config.enabled) clearPendingContinuation();
+			if (!config.enabled) {
+				clearPendingContinuation();
+				resumeWatchdog.stop();
+			}
 			ctx.ui.notify(
 				`pi-multi-account: failover ${config.enabled ? "enabled" : "disabled"} for this Pi process`,
 				"info",
@@ -8884,7 +8793,7 @@ ${note}` : basePrompt;
 				`Invalidated (need re-login): ${invalids.length ? invalids.join(", ") : "none"}`,
 				`Continuation: immediate ${config.autoContinue ? "ON" : "OFF"} · after all-account quota recovery ${config.resumeAfterAllAccountsRecover ? "ON" : "OFF"}`,
 				`Pending auto-resume: ${hasPendingResume() ? `yes (${pendingResume?.mode ?? "unknown"}; reason: ${pendingResume?.reason ?? "unknown"})` : "none"}`,
-				`Resume watchdog: ${activeResumeWatch ? `watching${toolInFlight ? " · tool running" : ""}` : "idle"} · auto-recover ${config.autoRecoverStuck ? "ON" : "OFF"}`,
+				`Resume watchdog: ${resumeWatchdog.state.phase === "idle" ? "idle" : `watching${resumeWatchdog.state.tools ? " · tool running" : ""}`} · auto-recover ${config.autoRecoverStuck ? "ON" : "OFF"}`,
 				`Compaction routing: ${config.routeCompactionToHealthyAccount ? "to healthy account" : "off"}${compactionRoutedNote ? ` (last: ${compactionRoutedNote})` : ""}${lastContextOverflowAt ? ` · last overflow ${formatUntil(lastContextOverflowAt)}` : ""}`,
 				`Auto-continue breaker: ${isBreakerOpen() ? `OPEN — advisory mode until ${formatUntil(breakerOpenUntil)} (manual switching; /multi-account reset to re-enable)` : `closed${recoveryFailures ? ` (${recoveryFailures}/${BREAKER_FAILURE_THRESHOLD} recent failures)` : ""}`}`,
 				`Governor: ${
@@ -9602,7 +9511,7 @@ ${note}` : basePrompt;
 		if (pendingWakeTimer) clearTimeout(pendingWakeTimer);
 		pendingWakeTimer = undefined;
 		clearUsageStatusTimer();
-		endResumeWatch();
+		resumeWatchdog.stop();
 	}
 
 	function prepareSharedRoutes(slotIds: readonly string[], port: number): boolean {
@@ -10437,7 +10346,7 @@ ${note}` : basePrompt;
 		resetGovernor();
 		startFreshFailoverChain();
 		userAbortedChain = false;
-		watchdogAborting = false;
+		resumeWatchdog.stop();
 		expectingInjectedContinuation = false;
 		recoveryFailures = 0;
 		breakerOpenUntil = 0;
@@ -10496,10 +10405,9 @@ ${note}` : basePrompt;
 		contextGuardWantsCompaction = false;
 		contextGuardCompactionRetryAfter = 0;
 		settleContextGuardCompaction();
-		endResumeWatch();
+		resumeWatchdog.stop();
 		await Promise.all(pendingNativePublications);
 		stopSlotProxy(event?.reason);
-		watchdogAborting = false;
 		expectingInjectedContinuation = false;
 		userAbortedChain = false;
 		autoContinuesThisPrompt = 0;
@@ -10553,17 +10461,15 @@ ${note}` : basePrompt;
 		"tool_execution_update",
 	] as const) {
 		safeOn(evt, () => {
-			noteResumeProgress();
+			resumeWatchdog.progress();
 		});
 	}
 	safeOn("message_start", (_event, ctx) => applyOnlyActiveFilter(ctx));
 	safeOn("tool_execution_start", () => {
-		toolInFlight++;
-		noteResumeProgress();
+		resumeWatchdog.progress(1);
 	});
 	safeOn("tool_execution_end", () => {
-		toolInFlight = Math.max(0, toolInFlight - 1);
-		noteResumeProgress();
+		resumeWatchdog.progress(-1);
 	});
 
 	safeOn("input", async (event, ctx) => {
@@ -10685,7 +10591,7 @@ ${note}` : basePrompt;
 		const userProbe = userPromptStartsTurn;
 		userPromptStartsTurn = false;
 		if (gateExhaustedTurn(ctx, userProbe)) return;
-		noteResumeProgress();
+		resumeWatchdog.progress();
 		currentPromptSwitch = undefined;
 		automaticModelTarget = undefined;
 		responseCooldownHints.clear();
@@ -10822,7 +10728,7 @@ ${note}` : basePrompt;
 			}
 			return;
 		}
-		noteResumeProgress();
+		resumeWatchdog.progress();
 		noteProviderRequestObserved();
 		if (ctx.model && usageFamily(ctx.model.provider) === "codex") {
 			const auth = readAuthFile();
@@ -11092,15 +10998,15 @@ ${note}` : basePrompt;
 		if (!automaticFailoverEnabled()) return;
 		if (exhaustedGateAborting) {
 			exhaustedGateAborting = false;
-			endResumeWatch();
+			resumeWatchdog.stop();
 			currentPromptSwitch = undefined;
 			continuationDispatchedForAgentTurn = false;
 			return;
 		}
 		const stop = lastAssistantStopReason((event as any).messages ?? []);
-		if (watchdogAborting) {
-			watchdogAborting = false;
-			endResumeWatch();
+		const watchdogRequestedAbort = resumeWatchdog.state.phase === "awaiting-abort";
+		resumeWatchdog.stop();
+		if (watchdogRequestedAbort && (stop === "aborted" || (stop === undefined && ctx.signal?.aborted))) {
 			const failed =
 				ctx.model?.provider && ctx.model?.id ? ctx.model : undefined;
 			currentPromptSwitch = undefined;
@@ -11114,17 +11020,15 @@ ${note}` : basePrompt;
 			}
 			return;
 		}
-		if (stop === "aborted" || ctx.signal?.aborted) {
+		if (stop === "aborted" || (!watchdogRequestedAbort && ctx.signal?.aborted)) {
 			chainEpoch++;
 			userAbortedChain = true;
 			startFreshFailoverChain();
 			clearPendingContinuation();
 			currentPromptSwitch = undefined;
 			continuationDispatchedForAgentTurn = false;
-			endResumeWatch();
 			return;
 		}
-		endResumeWatch();
 		if (stop !== "error") {
 			chainEpoch++;
 			clearPendingContinuation();

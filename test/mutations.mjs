@@ -37,6 +37,8 @@ const mutants = [
 	["credit-low-not-a-limit", "\t\"credit balance is too low\",\n", "", "turns started by background reports", "index.ts", "exhausted-route-gate-session.test.ts"],
 	["usage-reading-always-deferred", "if (options.fromResponseHeaders && blockMs === 0 && sameUsageReading(previous, snapshot)) {", "if (options.fromResponseHeaders) {", "changes what another reader decides", "index.ts", "failover.test.ts"],
 	["usage-reading-never-flushed", "if (usageTelemetryUnsaved) persist();", "", "latest Codex reading", "index.ts", "failover.test.ts"],
+	["watchdog-abort-survives-stop", 'case "stop":\n\t\t\treturn { phase: "idle" };', 'case "stop":\n\t\t\treturn state;', "abort report cannot rearm recovery after a new prompt", "resume-watchdog.ts", "failover.test.ts"],
+	["watchdog-abort-overrides-success", 'if (watchdogRequestedAbort && (stop === "aborted" || (stop === undefined && ctx.signal?.aborted))) {', 'if (watchdogRequestedAbort) {', "abort report cannot rearm recovery after a completed turn", "index.ts", "failover.test.ts"],
 ];
 
 for (const [name, before, after, pattern, sourceFile = "slot-proxy.ts", testFile = "slot-proxy.test.ts"] of mutants) {

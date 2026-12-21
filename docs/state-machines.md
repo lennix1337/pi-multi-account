@@ -24,7 +24,7 @@ finding is recorded here and deliberately not changed.
 | 4 | Cursor upstream watchdog | armed / stopped | closure flag, correct | none |
 | 5 | Cursor conversation registry | stored / stale / forgotten (+ generation) | map + counter, correct | none |
 | 6 | Context-guard compaction | idle / wanting / in flight / backoff | 6 variables → + request sequence | F4 P2 fixed |
-| 7 | Resume watchdog (stuck turn) | idle / watching / aborting | 5 variables | F5 P2 fixed |
+| 7 | Resume watchdog (stuck turn) | idle / watching / awaiting abort / reminding | explicit union and transition function | F5 P2 fixed |
 | 8 | Pending resume + wake timer | none / armed / parked | nullable object + persisted marker + timer + backoff | F6 P3 |
 | 9 | Account availability (cooldown / invalid / untrusted) | ready / cooling / invalidated | 5 maps + persisted file | F7 P3 |
 | 10 | Governor (loop bound) | dormant / armed / stopped | 7 variables | none |
@@ -136,25 +136,16 @@ Explicit and correct; no change.
 
 ## 7. Resume watchdog
 
-`index.ts:4431` `activeResumeWatch`, `progressWatchdogTimer`, `watchdogAborting`, `toolInFlight`,
-`stuckReminders`, `lastResumeProgressAt`, `watchdogCtx`; `beginResumeWatch`, `endResumeWatch`,
-`onResumeStuck`.
+`resume-watchdog.ts` owns the phase transitions and timer; `index.ts` supplies the Pi callbacks.
 
-- **States:** idle · watching · aborting (we called `ctx.abort()` and expect `agent_end(aborted)`).
-- **Events:** continuation dispatched, any progress event, tool start/end, timer tick, `agent_end`,
-  user control, shutdown.
-- **F5 P2 — unanswered watchdog abort.** `watchdogAborting` is how `agent_end` tells our abort from
-  a user Esc, but nothing cleared it if the host never answered the abort, and the stuck timer was
-  not re-armed after the abort. The flag then survived a new prompt (`claimUserControl` does not
-  reset it) and the user's next Esc was read as "our recovery": a same-provider retry was armed for
-  work the user had just cancelled. **Fixed:** after the abort a verification tick runs
-  (`ABORT_REPORT_GRACE_WINDOWS` × `stuckWatchdogMs`); if the flag is still set it is written off
-  (`resume_abort_unanswered`) and the bounded reminder path takes over without aborting again.
-  Test: `test/failover.test.ts` "a watchdog abort the host never reports does not turn a later user
-  Esc into a recovery".
-- Catalogued (P3): `watchdogAborting` appears at 14 sites; a union
-  `idle | watching | aborting` would remove the remaining ad-hoc resets. Not done: it crosses
-  `stopEverything`, both command handlers and `agent_end`, and the fix above closes the bug.
+- **States:** idle · watching · awaiting abort report · reminding.
+- **F5 P2 — stale watchdog abort.** A new prompt ends the current watch, including any outstanding
+  abort. A completed turn takes precedence over an abort request. If the continuation call settles
+  before `agent_end`, only its abort grace timer remains; expiry clears the watch. If the turn is
+  still running at expiry, the watchdog only reminds until it sees progress again.
+- **Invariants:** only a watching turn without a running tool can request an abort; cleanup from
+  a previous continuation cannot end a new watch. `test/failover.test.ts` covers the host callback
+  orderings, including the normal same-route retry after a confirmed watchdog abort.
 
 ## 8. Pending resume and wake timers
 

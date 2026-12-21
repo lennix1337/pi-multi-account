@@ -7409,6 +7409,51 @@ test("a watchdog abort the host never reports does not turn a later user Esc int
 	await t.fire("session_shutdown");
 });
 
+for (const outcome of ["new prompt", "completed turn", "settled attempt past the grace period"] as const) {
+	test(`a watchdog awaiting an abort report cannot rearm recovery after a ${outcome}`, async (testCtx) => {
+		let release!: () => void;
+		let markStarted!: () => void;
+		const blocked = new Promise<void>((resolve) => { release = resolve; });
+		const started = new Promise<void>((resolve) => { markStarted = resolve; });
+		const t = setup({
+			current: { provider: "anthropic", id: "claude-opus-4-8" },
+			idle: false,
+			config: { stuckWatchdogMs: 40 },
+			continueBlocks: () => {
+				markStarted();
+				return blocked;
+			},
+		});
+		testCtx.mock.timers.enable({ apis: ["setTimeout"] });
+		const err = assistantError("anthropic", "claude-opus-4-8", "429 rate limit");
+		await t.fire("message_end", { message: err });
+		t.setIdle(true);
+		const pending = t.fire("agent_end", { messages: [err] });
+		try {
+			await started;
+			testCtx.mock.timers.tick(40);
+			assert.equal(t.rec.aborts, 1, "the watchdog requested an abort");
+			if (outcome === "completed turn") {
+				await t.fire("agent_end", { messages: [okAssistant(t.ctx.model.provider, t.ctx.model.id)] });
+			} else {
+				if (outcome === "new prompt") {
+					await t.input("new task");
+				} else {
+					release();
+					await pending;
+					testCtx.mock.timers.tick(160);
+				}
+				await t.fire("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] });
+			}
+			assert.equal(t.readState().pendingReason, undefined, "no retry is armed for work that ended");
+		} finally {
+			release();
+			await pending;
+			await t.fire("session_shutdown");
+		}
+	});
+}
+
 test("the watchdog never aborts a resumed turn while a tool (build/test) is running", async () => {
 	let release: () => void = () => {};
 	const blocked = new Promise<void>((res) => {

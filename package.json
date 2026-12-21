@@ -58,6 +58,7 @@
     "compaction-summary.ts",
     "context-guard.ts",
     "recovery-safety.ts",
+    "resume-watchdog.ts",
     "completion-route-planner.ts",
     "provider-priority.ts",
     "child-usability.ts",

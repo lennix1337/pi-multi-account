@@ -2977,6 +2977,49 @@ test("a fresh user message is never swallowed into a private cooldown queue", as
 	);
 });
 
+test("input while every account cools passes through and leaves no wake timer behind", async () => {
+	const t = setup({
+		current: { provider: "anthropic", id: "claude-opus-4-8" },
+		seedCooldownsMsFromNow: {
+			anthropic: 60 * 60 * 1000,
+			"openai-codex-account-2": 60 * 60 * 1000,
+		},
+	});
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	const live = new Set<unknown>();
+	globalThis.setTimeout = ((fn: any, ms?: number, ...args: any[]) => {
+		const handle: unknown = realSetTimeout(
+			(...callArgs: any[]) => {
+				live.delete(handle);
+				return fn(...callArgs);
+			},
+			ms,
+			...args,
+		);
+		live.add(handle);
+		return handle;
+	}) as typeof setTimeout;
+	globalThis.clearTimeout = ((handle: any) => {
+		live.delete(handle);
+		return realClearTimeout(handle);
+	}) as typeof clearTimeout;
+	let result: any;
+	const stray: unknown[] = [];
+	try {
+		result = await t.input("keep going while cooling");
+		stray.push(...live);
+	} finally {
+		globalThis.setTimeout = realSetTimeout;
+		globalThis.clearTimeout = realClearTimeout;
+		for (const handle of live) realClearTimeout(handle as any);
+	}
+	assert.equal(result?.action, "continue", "the message goes on to Pi untouched");
+	assert.equal(t.rec.sent.length, 0, "the extension keeps no copy of the message");
+	assert.equal(stray.length, 0, "the input handler arms no wake timer for the message");
+	await t.fire("session_shutdown");
+});
+
 test("slash commands bypass the cooldown input queue", async () => {
 	const t = setup({
 		accounts: ONE_ACCOUNT,

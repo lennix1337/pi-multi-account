@@ -14,7 +14,6 @@ const HOOK = /^\tsafeOn\(\s*"([^"]+)"/;
 
 const ALLOWED: Record<string, string> = {
 	resumeWithExistingContext: "gated by allowAction('resume the interrupted turn')",
-	attemptQueuedInputResume: "gated by allowAction('send a held message')",
 	"on:session_compact": "gated by allowAction('carry on after compaction')",
 	"on:agent_settled": "gated by allowAction('ask for a summary')",
 	"on:input": "preserves newer owner intent by queueing it as followUp",
@@ -30,7 +29,6 @@ const ALLOWED: Record<string, string> = {
 const GATED = [
 	"activateFallback",
 	"resumeWithExistingContext",
-	"attemptQueuedInputResume",
 	"on:session_compact",
 	"on:agent_settled",
 ];

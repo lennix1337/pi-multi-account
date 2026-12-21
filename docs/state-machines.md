@@ -35,7 +35,7 @@ finding is recorded here and deliberately not changed.
 | 15 | Shared slot-proxy coordinator | no server / starting / canonical / foreign | 12 fields across closure + coordinator | F10 P3 |
 | 16 | Usage polling | idle / fetching / cached | map of promises + interval | none |
 | 17 | OAuth forced refresh | idle / in flight → refreshed / terminal / transient / unsupported | single-flight map, explicit result union | none |
-| 18 | Held-input queue (`queuedUserInputs`) | empty (never populated) | dead machine | F11 P3 |
+| 18 | Held-input queue (removed) | — | — | F11 P3 fixed |
 | 19 | Persisted failover state file | versioned JSON | `as ProviderFailoverState`, no field validation | F12 P3 |
 | 20 | Cursor module loader (`cursor-bridge.ts`) | unloaded / loading / loaded / failed(+retry) | single-flight promise, correct | none |
 
@@ -272,14 +272,13 @@ written is `terminal`, never `transient`. Explicit and correct.
 
 ## 18. Held-input queue
 
-`index.ts:4405` `queuedUserInputs`, `queuedInputWakeTimer`, `queuedWakeBackoffMs`,
-`scheduleQueuedInputWake`, `attemptQueuedInputResume`.
+Removed. Nothing pushed to the queue (`queuedUserInputs`) once the `input` handler began leaving the
+message in Pi's transcript, so its timer, backoff and flush loop were unreachable. The queue, the
+timer, `scheduleQueuedInputWake`, `attemptQueuedInputResume` and the held-message note on `stop` are
+gone. While every account cools, the `input` handler passes the message on and arms no timer; the
+pending-resume machine owns recovery.
 
-- **F11 P3 — dead machine.** Nothing pushes to `queuedUserInputs` any more (the `input` handler
-  deliberately lets the message stay in Pi's transcript). Every reader sees an empty array, so the
-  timer, backoff and flush loop are unreachable. Had it been live, two concurrent
-  `attemptQueuedInputResume` runs (timer wake and manual selection) would both send `queue[0]`.
-  Catalogued; removal is a separate cleanup.
+- **F11 P3 — fixed** (dead machine deleted). `test/failover.test.ts` pins the surviving behaviour.
 
 ## 19. Persisted failover state
 

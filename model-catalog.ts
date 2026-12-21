@@ -328,3 +328,78 @@ export async function fetchCodexModelCatalog(
 		clearTimeout(timer);
 	}
 }
+
+export type AnthropicCatalogCredential = {
+	type?: string;
+	access?: string;
+	key?: string;
+};
+
+export class AnthropicCatalogFetchError extends Error {
+	readonly status?: number;
+
+	constructor(message: string, status?: number) {
+		super(message);
+		this.name = "AnthropicCatalogFetchError";
+		this.status = status;
+	}
+}
+
+/** Fetch the Claude model IDs the account can use, strongest first, without dated aliases. */
+export async function fetchAnthropicModelCatalog(
+	credential: AnthropicCatalogCredential,
+	options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+): Promise<string[]> {
+	const headers: Record<string, string> = {
+		"anthropic-version": "2023-06-01",
+		Accept: "application/json",
+	};
+	if (credential.type === "oauth") {
+		if (!credential.access) throw new AnthropicCatalogFetchError("Anthropic login has no access token");
+		headers.Authorization = `Bearer ${credential.access}`;
+		headers["anthropic-beta"] = "oauth-2025-04-20";
+	} else {
+		if (!credential.key) throw new AnthropicCatalogFetchError("Anthropic account has no API key");
+		headers["x-api-key"] = credential.key;
+	}
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 8_000);
+	try {
+		const response = await (options.fetchImpl ?? fetch)(
+			"https://api.anthropic.com/v1/models?limit=1000",
+			{ method: "GET", headers, signal: controller.signal },
+		);
+		if (!response.ok) {
+			throw new AnthropicCatalogFetchError(
+				`Anthropic model catalog returned HTTP ${response.status}`,
+				response.status,
+			);
+		}
+		const body = record(await response.json());
+		const data = Array.isArray(body.data) ? body.data : [];
+		const ids = rankAnthropicModelIds(data.map((raw: unknown) => record(raw).id as string));
+		if (ids.length === 0) throw new AnthropicCatalogFetchError("Anthropic model catalog returned no models");
+		return ids;
+	} catch (error) {
+		if (error instanceof AnthropicCatalogFetchError) throw error;
+		if ((error as any)?.name === "AbortError") {
+			throw new AnthropicCatalogFetchError("Anthropic model catalog request timed out");
+		}
+		throw new AnthropicCatalogFetchError(
+			`Anthropic model catalog request failed: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** Older point releases of the same Claude line, nearest first, for a release the host catalog does not know yet. */
+export function anthropicSiblingIds(id: string): string[] {
+	const match = /^(claude-(?:opus|sonnet|haiku)-\d+)-(\d+)$/.exec(id);
+	if (!match) return [];
+	const [, line, minor] = match;
+	const siblings: string[] = [];
+	for (let version = Number(minor) - 1; version >= 1; version--) siblings.push(`${line}-${version}`);
+	siblings.push(line!);
+	return siblings;
+}

@@ -10,7 +10,7 @@ import fs, {
 	writeFileSync,
 } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -15141,4 +15141,211 @@ test("idle main thread moves away immediately when its active account becomes in
 	await new Promise((resolve) => setImmediate(resolve));
 	assert.equal(t.ctx.model?.provider, "anthropic-account-2");
 	await t.fire("session_shutdown");
+});
+
+test("startup publishes Claude models the account lists but the host catalog lacks, with the nearest sibling's limits", async () => {
+	rmSync(MODELS, { force: true });
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		if (String(input).startsWith("https://api.anthropic.com/v1/models")) {
+			return new Response(JSON.stringify({ data: [{ id: "claude-opus-5-6" }, { id: "claude-opus-5-5" }] }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		return originalFetch(input, init);
+	}) as typeof fetch;
+	const t = setup({
+		current: { provider: "anthropic", id: "claude-opus-5-5" },
+		accounts: { anthropic: { type: "oauth", access: "a-tok-1", refresh: "a-ref-1" } },
+		config: { autoDiscoverModels: true },
+	});
+	try {
+		await t.fire("session_start");
+		const models = JSON.parse(readFileSync(MODELS, "utf8")).providers.anthropic.models;
+		const added = models.find((model: any) => model.id === "claude-opus-5-6");
+		const sibling = models.find((model: any) => model.id === "claude-opus-5-5");
+		assert.ok(added, "the account's newer Claude model must be published");
+		assert.ok(sibling);
+		assert.equal(added.contextWindow, sibling.contextWindow);
+		assert.equal(added.maxTokens, sibling.maxTokens);
+		assert.equal(added.reasoning, sibling.reasoning);
+	} finally {
+		globalThis.fetch = originalFetch;
+		await t.fire("session_shutdown");
+		rmSync(MODELS, { force: true });
+	}
+});
+
+test("the Claude catalog belongs to its account and a failing API is retried only after the interval", async () => {
+	rmSync(MODELS, { force: true });
+	const originalFetch = globalThis.fetch;
+	let calls = 0;
+	let reply: () => Response = () => new Response("down", { status: 503 });
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		if (String(input).startsWith("https://api.anthropic.com/v1/models")) {
+			calls++;
+			return reply();
+		}
+		return originalFetch(input, init);
+	}) as typeof fetch;
+	const t = setup({
+		current: { provider: "anthropic", id: "claude-opus-5-5" },
+		accounts: { anthropic: { type: "oauth", access: "a-tok-1", refresh: "a-ref-1" } },
+		config: { autoDiscoverModels: true },
+	});
+	const published = () =>
+		JSON.parse(readFileSync(MODELS, "utf8")).providers.anthropic.models.map((model: any) => model.id);
+	try {
+		await t.fire("session_start");
+		await t.fire("session_start");
+		assert.equal(calls, 1, "a failed catalog request waits for the interval before the next try");
+
+		const auth = JSON.parse(readFileSync(AUTH, "utf8"));
+		auth.anthropic = { type: "oauth", access: "b-tok-1", refresh: "b-ref-1" };
+		writeFileSync(AUTH, JSON.stringify(auth));
+		reply = () =>
+			new Response(JSON.stringify({ data: [{ id: "claude-opus-5-6" }, { id: "claude-opus-5-5" }] }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		await t.fire("session_start");
+		assert.equal(calls, 2, "another account fetches its own catalog at once");
+		assert.ok(published().includes("claude-opus-5-6"));
+
+		auth.anthropic = { type: "oauth", access: "c-tok-1", refresh: "c-ref-1" };
+		writeFileSync(AUTH, JSON.stringify(auth));
+		reply = () => new Response("down", { status: 503 });
+		await t.fire("session_start");
+		assert.equal(calls, 3);
+		assert.ok(!published().includes("claude-opus-5-6"), "the previous account's models are not kept for a new one");
+	} finally {
+		globalThis.fetch = originalFetch;
+		await t.fire("session_shutdown");
+		rmSync(MODELS, { force: true });
+	}
+});
+
+test("the Claude catalog drops a removed account, ignores a late answer and keeps the failure interval on a forced sync", async () => {
+	rmSync(MODELS, { force: true });
+	const originalFetch = globalThis.fetch;
+	let calls = 0;
+	const catalog = (...ids: string[]) =>
+		new Response(JSON.stringify({ data: ids.map((id) => ({ id })) }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+	let reply: () => Response | Promise<Response> = () => catalog("claude-opus-5-6", "claude-opus-5-5");
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		if (String(input).startsWith("https://api.anthropic.com/v1/models")) {
+			calls++;
+			return reply();
+		}
+		return originalFetch(input, init);
+	}) as typeof fetch;
+	const t = setup({
+		current: { provider: "anthropic", id: "claude-opus-5-5" },
+		accounts: { anthropic: { type: "oauth", access: "a-tok-1", refresh: "a-ref-1" } },
+		config: { autoDiscoverModels: true },
+	});
+	const published = (): string[] => {
+		if (!existsSync(MODELS)) return [];
+		const models = JSON.parse(readFileSync(MODELS, "utf8")).providers?.anthropic?.models ?? [];
+		return models.map((model: any) => model.id);
+	};
+	const settle = async (expected: number) => {
+		for (let i = 0; i < 100 && calls < expected; i++) await new Promise((r) => setTimeout(r, 20));
+		await new Promise((r) => setTimeout(r, 100));
+	};
+	try {
+		await t.fire("session_start");
+		assert.equal(calls, 1);
+		assert.ok(published().includes("claude-opus-5-6"));
+
+		reply = () => new Response("down", { status: 503 });
+		await t.command("rediscover");
+		await settle(2);
+		assert.equal(calls, 2, "a forced sync refreshes a catalog that last succeeded");
+		assert.ok(published().includes("claude-opus-5-6"), "a failed refresh keeps the last good catalog");
+		await t.command("rediscover");
+		await settle(3);
+		assert.equal(calls, 2, "a forced sync still waits the interval after a failure");
+
+		let answer!: (response: Response) => void;
+		reply = () => new Promise<Response>((resolve) => { answer = resolve; });
+		const auth = JSON.parse(readFileSync(AUTH, "utf8"));
+		auth.anthropic = { type: "oauth", access: "b-tok-1", refresh: "b-ref-1" };
+		writeFileSync(AUTH, JSON.stringify(auth));
+		const late = t.fire("session_start");
+		await settle(3);
+		assert.equal(calls, 3);
+		assert.ok(!published().includes("claude-opus-5-6"), "a new account unpublishes the previous account's models before its own answer");
+
+		delete auth.anthropic;
+		writeFileSync(AUTH, JSON.stringify(auth));
+		await t.fire("session_start");
+		assert.ok(!published().includes("claude-opus-5-6"), "a removed account's models are unpublished");
+
+		answer(catalog("claude-opus-5-7", "claude-opus-5-5"));
+		await late;
+		assert.ok(!published().includes("claude-opus-5-7"), "a late answer for a removed account is ignored");
+	} finally {
+		globalThis.fetch = originalFetch;
+		await t.fire("session_shutdown");
+		rmSync(MODELS, { force: true });
+	}
+});
+
+test("a pending switch to one Claude account cannot cancel the catalog of the next, and removing it unpublishes its own models", async () => {
+	rmSync(MODELS, { force: true });
+	const originalFetch = globalThis.fetch;
+	let ids = ["claude-opus-5-6", "claude-opus-5-5"];
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		if (String(input).startsWith("https://api.anthropic.com/v1/models")) {
+			return new Response(JSON.stringify({ data: ids.map((id) => ({ id })) }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		return originalFetch(input, init);
+	}) as typeof fetch;
+	const t = setup({
+		current: { provider: "anthropic", id: "claude-opus-5-5" },
+		accounts: { anthropic: { type: "oauth", access: "a-tok-1", refresh: "a-ref-1" } },
+		config: { autoDiscoverModels: true },
+	});
+	const published = (): string[] => {
+		if (!existsSync(MODELS)) return [];
+		const models = JSON.parse(readFileSync(MODELS, "utf8")).providers?.anthropic?.models ?? [];
+		return models.map((model: any) => model.id);
+	};
+	try {
+		await t.fire("session_start");
+		assert.ok(published().includes("claude-opus-5-6"));
+
+		const auth = JSON.parse(readFileSync(AUTH, "utf8"));
+		auth.anthropic = { type: "oauth", access: "b-tok-1", refresh: "b-ref-1" };
+		writeFileSync(AUTH, JSON.stringify(auth));
+		ids = ["claude-opus-5-7", "claude-opus-5-5"];
+		const lockfile = createRequire(import.meta.url)("proper-lockfile");
+		const release = await lockfile.lock(MODELS, { realpath: false });
+		await t.command("rediscover");
+		await new Promise((r) => setTimeout(r, 40));
+		auth.anthropic = { type: "oauth", access: "c-tok-1", refresh: "c-ref-1" };
+		writeFileSync(AUTH, JSON.stringify(auth));
+		await t.command("rediscover");
+		await new Promise((r) => setTimeout(r, 40));
+		await release();
+		for (let i = 0; i < 100 && !published().includes("claude-opus-5-7"); i++) await new Promise((r) => setTimeout(r, 20));
+		assert.ok(published().includes("claude-opus-5-7"), "the account switched to last keeps its own catalog");
+
+		delete auth.anthropic;
+		writeFileSync(AUTH, JSON.stringify(auth));
+		await t.fire("session_start");
+		assert.ok(!published().includes("claude-opus-5-7"), "a removed account's own models are unpublished");
+	} finally {
+		globalThis.fetch = originalFetch;
+		await t.fire("session_shutdown");
+		rmSync(MODELS, { force: true });
+	}
 });

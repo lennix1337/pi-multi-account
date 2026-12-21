@@ -257,3 +257,74 @@ test("fetchOllamaCloudCatalog throws on empty catalog", async () => {
 		/no models/,
 	);
 });
+
+test("fetchAnthropicModelCatalog lists the account's models with OAuth headers", async () => {
+	const { fetchAnthropicModelCatalog } = await import("../model-catalog.ts");
+	const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+	const fakeFetch = (async (url: any, init: any) => {
+		calls.push({ url: String(url), headers: init.headers });
+		return {
+			ok: true,
+			status: 200,
+			json: async () => ({
+				data: [
+					{ id: "claude-opus-9-1", type: "model" },
+					{ id: "claude-opus-9", type: "model" },
+					{ id: "claude-sonnet-9-1-20990101", type: "model" },
+				],
+			}),
+		} as any;
+	}) as any;
+	const ids = await fetchAnthropicModelCatalog(
+		{ type: "oauth", access: "test-access" },
+		{ fetchImpl: fakeFetch },
+	);
+	assert.deepEqual(ids, ["claude-opus-9-1", "claude-opus-9"]);
+	assert.match(calls[0]!.url, /^https:\/\/api\.anthropic\.com\/v1\/models/);
+	assert.equal(calls[0]!.headers.Authorization, "Bearer test-access");
+	assert.equal(calls[0]!.headers["anthropic-beta"], "oauth-2025-04-20");
+	assert.equal(calls[0]!.headers["anthropic-version"], "2023-06-01");
+});
+
+test("fetchAnthropicModelCatalog sends an API key as x-api-key", async () => {
+	const { fetchAnthropicModelCatalog } = await import("../model-catalog.ts");
+	let headers: Record<string, string> = {};
+	const fakeFetch = (async (_url: any, init: any) => {
+		headers = init.headers;
+		return { ok: true, status: 200, json: async () => ({ data: [{ id: "claude-haiku-9" }] }) } as any;
+	}) as any;
+	assert.deepEqual(
+		await fetchAnthropicModelCatalog({ type: "api_key", key: "test-key" }, { fetchImpl: fakeFetch }),
+		["claude-haiku-9"],
+	);
+	assert.equal(headers["x-api-key"], "test-key");
+	assert.equal(headers.Authorization, undefined);
+});
+
+test("fetchAnthropicModelCatalog reports the HTTP status and empty catalogs", async () => {
+	const { fetchAnthropicModelCatalog, AnthropicCatalogFetchError } = await import("../model-catalog.ts");
+	const failing = (async () => ({ ok: false, status: 401, json: async () => ({}) }) as any) as any;
+	await assert.rejects(
+		() => fetchAnthropicModelCatalog({ type: "oauth", access: "x" }, { fetchImpl: failing }),
+		(error: any) => error instanceof AnthropicCatalogFetchError && error.status === 401,
+	);
+	const empty = (async () => ({ ok: true, status: 200, json: async () => ({ data: [] }) }) as any) as any;
+	await assert.rejects(
+		() => fetchAnthropicModelCatalog({ type: "oauth", access: "x" }, { fetchImpl: empty }),
+		/no models/,
+	);
+});
+
+test("a Claude release newer than the host catalog borrows its closest older sibling's limits", async () => {
+	const { anthropicSiblingIds } = await import("../model-catalog.ts");
+	assert.deepEqual(anthropicSiblingIds("claude-opus-5-6"), [
+		"claude-opus-5-5",
+		"claude-opus-5-4",
+		"claude-opus-5-3",
+		"claude-opus-5-2",
+		"claude-opus-5-1",
+		"claude-opus-5",
+	]);
+	assert.deepEqual(anthropicSiblingIds("claude-sonnet-6"), []);
+	assert.deepEqual(anthropicSiblingIds("claude-fable-5-2"), []);
+});

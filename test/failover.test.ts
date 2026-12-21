@@ -15225,3 +15225,72 @@ test("the Claude catalog belongs to its account and a failing API is retried onl
 		rmSync(MODELS, { force: true });
 	}
 });
+
+test("the Claude catalog drops a removed account, ignores a late answer and keeps the failure interval on a forced sync", async () => {
+	rmSync(MODELS, { force: true });
+	const originalFetch = globalThis.fetch;
+	let calls = 0;
+	const catalog = (...ids: string[]) =>
+		new Response(JSON.stringify({ data: ids.map((id) => ({ id })) }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+	let reply: () => Response | Promise<Response> = () => catalog("claude-opus-5-6", "claude-opus-5-5");
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		if (String(input).startsWith("https://api.anthropic.com/v1/models")) {
+			calls++;
+			return reply();
+		}
+		return originalFetch(input, init);
+	}) as typeof fetch;
+	const t = setup({
+		current: { provider: "anthropic", id: "claude-opus-5-5" },
+		accounts: { anthropic: { type: "oauth", access: "a-tok-1", refresh: "a-ref-1" } },
+		config: { autoDiscoverModels: true },
+	});
+	const published = (): string[] => {
+		if (!existsSync(MODELS)) return [];
+		const models = JSON.parse(readFileSync(MODELS, "utf8")).providers?.anthropic?.models ?? [];
+		return models.map((model: any) => model.id);
+	};
+	const settle = async (expected: number) => {
+		for (let i = 0; i < 100 && calls < expected; i++) await new Promise((r) => setTimeout(r, 20));
+		await new Promise((r) => setTimeout(r, 100));
+	};
+	try {
+		await t.fire("session_start");
+		assert.equal(calls, 1);
+		assert.ok(published().includes("claude-opus-5-6"));
+
+		reply = () => new Response("down", { status: 503 });
+		await t.command("rediscover");
+		await settle(2);
+		assert.equal(calls, 2, "a forced sync refreshes a catalog that last succeeded");
+		assert.ok(published().includes("claude-opus-5-6"), "a failed refresh keeps the last good catalog");
+		await t.command("rediscover");
+		await settle(3);
+		assert.equal(calls, 2, "a forced sync still waits the interval after a failure");
+
+		let answer!: (response: Response) => void;
+		reply = () => new Promise<Response>((resolve) => { answer = resolve; });
+		const auth = JSON.parse(readFileSync(AUTH, "utf8"));
+		auth.anthropic = { type: "oauth", access: "b-tok-1", refresh: "b-ref-1" };
+		writeFileSync(AUTH, JSON.stringify(auth));
+		const late = t.fire("session_start");
+		await settle(3);
+		assert.equal(calls, 3);
+
+		delete auth.anthropic;
+		writeFileSync(AUTH, JSON.stringify(auth));
+		await t.fire("session_start");
+		assert.ok(!published().includes("claude-opus-5-6"), "a removed account's models are unpublished");
+
+		answer(catalog("claude-opus-5-7", "claude-opus-5-5"));
+		await late;
+		assert.ok(!published().includes("claude-opus-5-7"), "a late answer for a removed account is ignored");
+	} finally {
+		globalThis.fetch = originalFetch;
+		await t.fire("session_shutdown");
+		rmSync(MODELS, { force: true });
+	}
+});

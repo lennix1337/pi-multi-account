@@ -3522,6 +3522,8 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	let discoveredAnthropicModelIds: string[] = [];
 	let anthropicCatalogAttemptAt = 0;
 	let anthropicCatalogAccount = "";
+	let anthropicCatalogFailed = false;
+	let anthropicCatalogRequest = 0;
 	// external: Ollama Cloud exposes a live model catalog at /v1/models.
 	let discoveredOllamaModelIds: string[] = [];
 	let ollamaCatalogFetchedAt = 0;
@@ -4316,35 +4318,64 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		return ids;
 	}
 
+	async function republishAnthropicIfChanged(ctx: any) {
+		const before = registryAnthropicModelOrder.join(",");
+		refreshRegistryAnthropicModels(ctx);
+		if (registryAnthropicModelOrder.join(",") !== before) await publishProxiedSlots(ctx);
+	}
+
+	function anthropicCatalogAccountOf(entry: unknown): string {
+		const e = entry as any;
+		return String(e?.refresh ?? e?.key ?? e?.access ?? "");
+	}
+
 	async function syncAnthropicModelCatalog(ctx: any, force = false) {
 		if (!config.autoDiscoverModels) return;
 		const entry = readAuthFile()[ANTHROPIC_BASE];
-		if (!isEntryUsable(entry)) return;
-		const account = String((entry as any).refresh ?? (entry as any).key ?? (entry as any).access ?? "");
-		if (
-			!force &&
-			account === anthropicCatalogAccount &&
-			Date.now() - anthropicCatalogAttemptAt < ANTHROPIC_MODEL_CATALOG_TTL_MS
-		) {
+		if (!isEntryUsable(entry)) {
+			const had = discoveredAnthropicModelIds.length > 0;
+			discoveredAnthropicModelIds = [];
+			anthropicCatalogAccount = "";
+			anthropicCatalogAttemptAt = 0;
+			anthropicCatalogFailed = false;
+			anthropicCatalogRequest++;
+			if (had) await republishAnthropicIfChanged(ctx);
 			return;
 		}
-		if (account !== anthropicCatalogAccount) discoveredAnthropicModelIds = [];
+		const account = anthropicCatalogAccountOf(entry);
+		const sameAccount = account === anthropicCatalogAccount;
+		const fresh = Date.now() - anthropicCatalogAttemptAt < ANTHROPIC_MODEL_CATALOG_TTL_MS;
+		if (sameAccount && fresh && (!force || anthropicCatalogFailed)) return;
+		if (!sameAccount) discoveredAnthropicModelIds = [];
 		anthropicCatalogAccount = account;
 		anthropicCatalogAttemptAt = Date.now();
+		const request = ++anthropicCatalogRequest;
+		let ids: string[] | undefined;
 		try {
-			discoveredAnthropicModelIds = await fetchAnthropicModelCatalog(entry as any);
-			logEvent("anthropic_catalog_refresh", {
-				models: discoveredAnthropicModelIds.length,
-				sample: discoveredAnthropicModelIds.slice(0, 12).join(","),
-			});
+			ids = await fetchAnthropicModelCatalog(entry as any);
 		} catch (error) {
 			logEvent("anthropic_catalog_error", {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
-		const before = registryAnthropicModelOrder.join(",");
-		refreshRegistryAnthropicModels(ctx);
-		if (registryAnthropicModelOrder.join(",") !== before) await publishProxiedSlots(ctx);
+		const current = readAuthFile()[ANTHROPIC_BASE];
+		if (
+			request !== anthropicCatalogRequest ||
+			!isEntryUsable(current) ||
+			anthropicCatalogAccountOf(current) !== account
+		) {
+			logEvent("anthropic_catalog_stale", { reason: "account or request changed" });
+			return;
+		}
+		anthropicCatalogFailed = !ids;
+		if (ids) {
+			discoveredAnthropicModelIds = ids;
+			logEvent("anthropic_catalog_refresh", {
+				models: ids.length,
+				sample: ids.slice(0, 12).join(","),
+			});
+		}
+		await republishAnthropicIfChanged(ctx);
 	}
 
 	async function syncOllamaModelCatalog(ctx: any, force = false) {

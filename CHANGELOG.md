@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Resume watchdog
+
+- A watchdog cancellation no longer starts another retry after a completed reply or mistakes Esc on a new prompt for its own abort. If Pi never reports the abort, the watchdog lets it expire even when the continuation call has already settled.
+
 ### Dead held-message queue removed
 
 - The in-memory queue for messages typed while every account cools, its wake timer, the `Queued user messages` line in `/multi-account status`, and the held-message note on `/multi-account stop` are gone. Nothing could add to the queue since the `input` handler began leaving the message in Pi's transcript, so sending and resuming messages do not change; only the `/multi-account status` and `/multi-account stop` output changes (those lines no longer appear, even when the queue was empty). The `held_messages_returned`, `queued_input_*` and `compaction_allowed_over_queue` log events are no longer written.

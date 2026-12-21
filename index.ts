@@ -4318,10 +4318,15 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		return ids;
 	}
 
+	let anthropicPublication: Promise<void> = Promise.resolve();
+
 	async function republishAnthropicIfChanged(ctx: any) {
 		const before = registryAnthropicModelOrder.join(",");
 		refreshRegistryAnthropicModels(ctx);
-		if (registryAnthropicModelOrder.join(",") !== before) await publishProxiedSlots(ctx);
+		if (registryAnthropicModelOrder.join(",") === before) return;
+		const publication = anthropicPublication.then(() => publishProxiedSlots(ctx));
+		anthropicPublication = publication.catch(() => {});
+		await publication;
 	}
 
 	function anthropicCatalogAccountOf(entry: unknown): string {
@@ -4346,12 +4351,13 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		const fresh = Date.now() - anthropicCatalogAttemptAt < ANTHROPIC_MODEL_CATALOG_TTL_MS;
 		if (sameAccount && fresh && (!force || anthropicCatalogFailed)) return;
 		anthropicCatalogAccount = account;
+		anthropicCatalogAttemptAt = Date.now();
+		const request = ++anthropicCatalogRequest;
 		if (!sameAccount) {
 			discoveredAnthropicModelIds = [];
 			await republishAnthropicIfChanged(ctx);
+			if (request !== anthropicCatalogRequest) return;
 		}
-		anthropicCatalogAttemptAt = Date.now();
-		const request = ++anthropicCatalogRequest;
 		let ids: string[] | undefined;
 		try {
 			ids = await fetchAnthropicModelCatalog(entry as any);

@@ -10,7 +10,7 @@ import fs, {
 	writeFileSync,
 } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -15289,6 +15289,60 @@ test("the Claude catalog drops a removed account, ignores a late answer and keep
 		answer(catalog("claude-opus-5-7", "claude-opus-5-5"));
 		await late;
 		assert.ok(!published().includes("claude-opus-5-7"), "a late answer for a removed account is ignored");
+	} finally {
+		globalThis.fetch = originalFetch;
+		await t.fire("session_shutdown");
+		rmSync(MODELS, { force: true });
+	}
+});
+
+test("a pending switch to one Claude account cannot cancel the catalog of the next, and removing it unpublishes its own models", async () => {
+	rmSync(MODELS, { force: true });
+	const originalFetch = globalThis.fetch;
+	let ids = ["claude-opus-5-6", "claude-opus-5-5"];
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		if (String(input).startsWith("https://api.anthropic.com/v1/models")) {
+			return new Response(JSON.stringify({ data: ids.map((id) => ({ id })) }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		return originalFetch(input, init);
+	}) as typeof fetch;
+	const t = setup({
+		current: { provider: "anthropic", id: "claude-opus-5-5" },
+		accounts: { anthropic: { type: "oauth", access: "a-tok-1", refresh: "a-ref-1" } },
+		config: { autoDiscoverModels: true },
+	});
+	const published = (): string[] => {
+		if (!existsSync(MODELS)) return [];
+		const models = JSON.parse(readFileSync(MODELS, "utf8")).providers?.anthropic?.models ?? [];
+		return models.map((model: any) => model.id);
+	};
+	try {
+		await t.fire("session_start");
+		assert.ok(published().includes("claude-opus-5-6"));
+
+		const auth = JSON.parse(readFileSync(AUTH, "utf8"));
+		auth.anthropic = { type: "oauth", access: "b-tok-1", refresh: "b-ref-1" };
+		writeFileSync(AUTH, JSON.stringify(auth));
+		ids = ["claude-opus-5-7", "claude-opus-5-5"];
+		const lockfile = createRequire(import.meta.url)("proper-lockfile");
+		const release = await lockfile.lock(MODELS, { realpath: false });
+		await t.command("rediscover");
+		await new Promise((r) => setTimeout(r, 40));
+		auth.anthropic = { type: "oauth", access: "c-tok-1", refresh: "c-ref-1" };
+		writeFileSync(AUTH, JSON.stringify(auth));
+		await t.command("rediscover");
+		await new Promise((r) => setTimeout(r, 40));
+		await release();
+		for (let i = 0; i < 100 && !published().includes("claude-opus-5-7"); i++) await new Promise((r) => setTimeout(r, 20));
+		assert.ok(published().includes("claude-opus-5-7"), "the account switched to last keeps its own catalog");
+
+		delete auth.anthropic;
+		writeFileSync(AUTH, JSON.stringify(auth));
+		await t.fire("session_start");
+		assert.ok(!published().includes("claude-opus-5-7"), "a removed account's own models are unpublished");
 	} finally {
 		globalThis.fetch = originalFetch;
 		await t.fire("session_shutdown");

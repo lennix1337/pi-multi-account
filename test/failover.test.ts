@@ -15279,6 +15279,7 @@ test("the Claude catalog drops a removed account, ignores a late answer and keep
 		const late = t.fire("session_start");
 		await settle(3);
 		assert.equal(calls, 3);
+		assert.ok(!published().includes("claude-opus-5-6"), "a new account unpublishes the previous account's models before its own answer");
 
 		delete auth.anthropic;
 		writeFileSync(AUTH, JSON.stringify(auth));

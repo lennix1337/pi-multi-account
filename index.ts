@@ -4333,21 +4333,23 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		if (!config.autoDiscoverModels) return;
 		const entry = readAuthFile()[ANTHROPIC_BASE];
 		if (!isEntryUsable(entry)) {
-			const had = discoveredAnthropicModelIds.length > 0;
 			discoveredAnthropicModelIds = [];
 			anthropicCatalogAccount = "";
 			anthropicCatalogAttemptAt = 0;
 			anthropicCatalogFailed = false;
 			anthropicCatalogRequest++;
-			if (had) await republishAnthropicIfChanged(ctx);
+			await republishAnthropicIfChanged(ctx);
 			return;
 		}
 		const account = anthropicCatalogAccountOf(entry);
 		const sameAccount = account === anthropicCatalogAccount;
 		const fresh = Date.now() - anthropicCatalogAttemptAt < ANTHROPIC_MODEL_CATALOG_TTL_MS;
 		if (sameAccount && fresh && (!force || anthropicCatalogFailed)) return;
-		if (!sameAccount) discoveredAnthropicModelIds = [];
 		anthropicCatalogAccount = account;
+		if (!sameAccount) {
+			discoveredAnthropicModelIds = [];
+			await republishAnthropicIfChanged(ctx);
+		}
 		anthropicCatalogAttemptAt = Date.now();
 		const request = ++anthropicCatalogRequest;
 		let ids: string[] | undefined;

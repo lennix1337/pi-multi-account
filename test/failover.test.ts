@@ -15142,3 +15142,37 @@ test("idle main thread moves away immediately when its active account becomes in
 	assert.equal(t.ctx.model?.provider, "anthropic-account-2");
 	await t.fire("session_shutdown");
 });
+
+test("startup publishes Claude models the account lists but the host catalog lacks, with the nearest sibling's limits", async () => {
+	rmSync(MODELS, { force: true });
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		if (String(input).startsWith("https://api.anthropic.com/v1/models")) {
+			return new Response(JSON.stringify({ data: [{ id: "claude-opus-5-6" }, { id: "claude-opus-5-5" }] }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		return originalFetch(input, init);
+	}) as typeof fetch;
+	const t = setup({
+		current: { provider: "anthropic", id: "claude-opus-5-5" },
+		accounts: { anthropic: { type: "oauth", access: "a-tok-1", refresh: "a-ref-1" } },
+		config: { autoDiscoverModels: true },
+	});
+	try {
+		await t.fire("session_start");
+		const models = JSON.parse(readFileSync(MODELS, "utf8")).providers.anthropic.models;
+		const added = models.find((model: any) => model.id === "claude-opus-5-6");
+		const sibling = models.find((model: any) => model.id === "claude-opus-5-5");
+		assert.ok(added, "the account's newer Claude model must be published");
+		assert.ok(sibling);
+		assert.equal(added.contextWindow, sibling.contextWindow);
+		assert.equal(added.maxTokens, sibling.maxTokens);
+		assert.equal(added.reasoning, sibling.reasoning);
+	} finally {
+		globalThis.fetch = originalFetch;
+		await t.fire("session_shutdown");
+		rmSync(MODELS, { force: true });
+	}
+});

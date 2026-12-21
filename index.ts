@@ -259,8 +259,10 @@ function piAiGetModel(provider: string, id: string): any {
 	}
 }
 import {
+	anthropicSiblingIds,
 	CodexCatalogFetchError,
 	compareCodexModelStrength,
+	fetchAnthropicModelCatalog,
 	fetchCodexModelCatalog,
 	fetchOllamaCloudCatalog,
 	rankAnthropicModelIds,
@@ -833,6 +835,7 @@ const DEFAULT_USAGE_REFRESH_MS = 5 * 60 * 1000;
 const DEFAULT_USAGE_STATUS_REFRESH_MS = 60 * 1000;
 const CODEX_MODEL_CATALOG_TTL_MS = 5 * 60 * 1000;
 const OLLAMA_MODEL_CATALOG_TTL_MS = 30 * 60 * 1000;
+const ANTHROPIC_MODEL_CATALOG_TTL_MS = 30 * 60 * 1000;
 const MIN_ANTHROPIC_USAGE_REFRESH_MS = 10 * 60 * 1000;
 const MAX_MIGRATED_COOLDOWN_MS = 8 * 24 * 60 * 60 * 1000;
 // external: Codex may report a long rolling-window reset while its short window has already recovered.
@@ -2258,6 +2261,10 @@ const FABLE_MODEL_DEFS: Record<string, Record<string, unknown>> = {
 function anthropicModelDef(id: string, providerId: string) {
 	const canonical = piAiGetModel("anthropic", id) as any;
 	if (canonical) return { ...canonical, provider: providerId };
+	const sibling = anthropicSiblingIds(id)
+		.map((siblingId) => piAiGetModel("anthropic", siblingId) as any)
+		.find(Boolean);
+	if (sibling) return { ...sibling, id, name: id, provider: providerId };
 	const fable = FABLE_MODEL_DEFS[id];
 	if (fable) {
 		return {
@@ -3510,8 +3517,10 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	let cursorSetupFailureNotified = false;
 	let discoveredCodexModelOrder: string[] = [];
 	let registryCodexModelOrder: string[] = [];
-	// external: Anthropic does not provide a per-account model catalog API.
 	let registryAnthropicModelOrder: string[] = [];
+	// external: Anthropic lists the account's models at /v1/models before Pi's bundled catalog knows them.
+	let discoveredAnthropicModelIds: string[] = [];
+	let anthropicCatalogFetchedAt = 0;
 	// external: Ollama Cloud exposes a live model catalog at /v1/models.
 	let discoveredOllamaModelIds: string[] = [];
 	let ollamaCatalogFetchedAt = 0;
@@ -4150,6 +4159,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		}
 		const ranked = rankAnthropicModelIds([
 			...hostIds,
+			...discoveredAnthropicModelIds,
 			...DEFAULT_ANTHROPIC_MODELS,
 		]);
 		if (ranked.length === 0) return;
@@ -4303,6 +4313,35 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			if (!ids.includes(discovered)) ids.push(discovered);
 		}
 		return ids;
+	}
+
+	async function syncAnthropicModelCatalog(ctx: any, force = false) {
+		if (!config.autoDiscoverModels) return;
+		const entry = readAuthFile()[ANTHROPIC_BASE];
+		if (!isEntryUsable(entry)) return;
+		if (
+			!force &&
+				anthropicCatalogFetchedAt &&
+				Date.now() - anthropicCatalogFetchedAt < ANTHROPIC_MODEL_CATALOG_TTL_MS
+		) {
+			return;
+		}
+		try {
+			discoveredAnthropicModelIds = await fetchAnthropicModelCatalog(entry as any);
+			anthropicCatalogFetchedAt = Date.now();
+			logEvent("anthropic_catalog_refresh", {
+				models: discoveredAnthropicModelIds.length,
+				sample: discoveredAnthropicModelIds.slice(0, 12).join(","),
+			});
+		} catch (error) {
+			logEvent("anthropic_catalog_error", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return;
+		}
+		const before = registryAnthropicModelOrder.join(",");
+		refreshRegistryAnthropicModels(ctx);
+		if (registryAnthropicModelOrder.join(",") !== before) await publishProxiedSlots(ctx);
 	}
 
 	async function syncOllamaModelCatalog(ctx: any, force = false) {
@@ -4775,6 +4814,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			options.usage ? refreshRotationUsage(ctx) : undefined,
 			syncCodexModelCatalog(ctx, options.force),
 			syncOllamaModelCatalog(ctx, options.force),
+			syncAnthropicModelCatalog(ctx, options.force),
 		]);
 		const failed = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
 		if (failed) throw failed.reason;

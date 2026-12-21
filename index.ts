@@ -3520,7 +3520,8 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	let registryAnthropicModelOrder: string[] = [];
 	// external: Anthropic lists the account's models at /v1/models before Pi's bundled catalog knows them.
 	let discoveredAnthropicModelIds: string[] = [];
-	let anthropicCatalogFetchedAt = 0;
+	let anthropicCatalogAttemptAt = 0;
+	let anthropicCatalogAccount = "";
 	// external: Ollama Cloud exposes a live model catalog at /v1/models.
 	let discoveredOllamaModelIds: string[] = [];
 	let ollamaCatalogFetchedAt = 0;
@@ -4319,16 +4320,19 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		if (!config.autoDiscoverModels) return;
 		const entry = readAuthFile()[ANTHROPIC_BASE];
 		if (!isEntryUsable(entry)) return;
+		const account = String((entry as any).refresh ?? (entry as any).key ?? (entry as any).access ?? "");
 		if (
 			!force &&
-				anthropicCatalogFetchedAt &&
-				Date.now() - anthropicCatalogFetchedAt < ANTHROPIC_MODEL_CATALOG_TTL_MS
+			account === anthropicCatalogAccount &&
+			Date.now() - anthropicCatalogAttemptAt < ANTHROPIC_MODEL_CATALOG_TTL_MS
 		) {
 			return;
 		}
+		if (account !== anthropicCatalogAccount) discoveredAnthropicModelIds = [];
+		anthropicCatalogAccount = account;
+		anthropicCatalogAttemptAt = Date.now();
 		try {
 			discoveredAnthropicModelIds = await fetchAnthropicModelCatalog(entry as any);
-			anthropicCatalogFetchedAt = Date.now();
 			logEvent("anthropic_catalog_refresh", {
 				models: discoveredAnthropicModelIds.length,
 				sample: discoveredAnthropicModelIds.slice(0, 12).join(","),
@@ -4337,7 +4341,6 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			logEvent("anthropic_catalog_error", {
 				error: error instanceof Error ? error.message : String(error),
 			});
-			return;
 		}
 		const before = registryAnthropicModelOrder.join(",");
 		refreshRegistryAnthropicModels(ctx);

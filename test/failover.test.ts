@@ -15177,6 +15177,45 @@ test("startup publishes Claude models the account lists but the host catalog lac
 	}
 });
 
+for (const [name, branch, expected] of [
+	["a new session goes to the saved default once its model is published", [
+		{ type: "model_change", provider: "anthropic", modelId: "claude-opus-5-5" },
+	], "claude-opus-5-6"],
+	["a session with messages keeps the model it was on", [
+		{ type: "model_change", provider: "anthropic", modelId: "claude-opus-5-5" },
+		{ type: "message", message: { role: "user", content: "oi" } },
+	], "claude-opus-5-5"],
+] as const) {
+	test(`startup on Pi's fallback model: ${name}`, async () => {
+		rmSync(MODELS, { force: true });
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			if (String(input).startsWith("https://api.anthropic.com/v1/models")) {
+				return new Response(JSON.stringify({ data: [{ id: "claude-opus-5-6" }, { id: "claude-opus-5-5" }] }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			}
+			return originalFetch(input, init);
+		}) as typeof fetch;
+		const t = setup({
+			current: { provider: "anthropic", id: "claude-opus-5-5" },
+			accounts: { anthropic: { type: "oauth", access: "a-tok-1", refresh: "a-ref-1" } },
+			config: { autoDiscoverModels: true },
+			settings: { defaultProvider: "anthropic", defaultModel: "claude-opus-5-6" },
+		});
+		t.ctx.sessionManager = { getBranch: () => [...branch], getSessionId: () => "fresh" };
+		try {
+			await t.fire("session_start", { reason: "startup" });
+			assert.equal(t.ctx.model.id, expected);
+		} finally {
+			globalThis.fetch = originalFetch;
+			await t.fire("session_shutdown");
+			rmSync(MODELS, { force: true });
+		}
+	});
+}
+
 test("the Claude catalog belongs to its account and a failing API is retried only after the interval", async () => {
 	rmSync(MODELS, { force: true });
 	const originalFetch = globalThis.fetch;

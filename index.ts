@@ -3222,6 +3222,12 @@ function parseExplicitCliArgs(argv: readonly string[] = process.argv): {
 	return { model, provider, thinking };
 }
 
+// external: `--models` limits a new session to its own list, which wins over the saved default.
+function hasScopedCliModels(argv: readonly string[] = process.argv): boolean {
+	const end = argv.indexOf("--");
+	return argv.slice(2, end < 0 ? undefined : end).includes("--models");
+}
+
 async function resolveExplicitCliModelThinkingLevel(
 	args: ReturnType<typeof parseExplicitCliArgs>,
 	ctx: any,
@@ -4318,15 +4324,12 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		return ids;
 	}
 
-	let anthropicPublication: Promise<void> = Promise.resolve();
 
 	async function republishAnthropicIfChanged(ctx: any) {
 		const before = registryAnthropicModelOrder.join(",");
 		refreshRegistryAnthropicModels(ctx);
 		if (registryAnthropicModelOrder.join(",") === before) return;
-		const publication = anthropicPublication.then(() => publishProxiedSlots(ctx));
-		anthropicPublication = publication.catch(() => {});
-		await publication;
+		await publishProxiedSlots(ctx);
 	}
 
 	function anthropicCatalogAccountOf(entry: unknown): string {
@@ -10029,7 +10032,15 @@ ${note}` : basePrompt;
 		unprovisionOwnLoopbacks();
 	}
 
-	async function publishProxiedSlots(ctx: any): Promise<void> {
+	let slotPublication: Promise<void> = Promise.resolve();
+
+	function publishProxiedSlots(ctx: any): Promise<void> {
+		const publication = slotPublication.then(() => writeProxiedSlots(ctx));
+		slotPublication = publication.catch(() => {});
+		return publication;
+	}
+
+	async function writeProxiedSlots(ctx: any): Promise<void> {
 		if (!config.childProxy) return;
 		slotProxyContext = ctx ?? slotProxyContext;
 		const coordinator = slotProxyCoordinator;
@@ -10355,7 +10366,7 @@ ${note}` : basePrompt;
 		return { canSwitch, canResume, seamlessResume };
 	}
 
-	safeOn("session_start", async (_event, ctx) => {
+	safeOn("session_start", async (event, ctx) => {
 		const startEpoch = ++chainEpoch;
 		sessionClosed = false;
 		hostOwnsSessionModel = typeof ctx?.sessionManager?.getBranch === "function";
@@ -10378,9 +10389,14 @@ ${note}` : basePrompt;
 		if (!subagentChild) joinSharedProxy(sessionId);
 		startupModel = ctx?.model;
 		if (hostOwnsSessionModel && !subagentChild) {
-			const changes = ctx.sessionManager.getBranch().filter((entry: any) => entry.type === "model_change");
+			const branch = ctx.sessionManager.getBranch();
+			const changes = branch.filter((entry: any) => entry.type === "model_change");
 			const last = changes.at(-1);
 			if (last?.provider && last?.modelId) startupModel = { provider: last.provider, id: last.modelId };
+			// external: a new session whose default model is not in Pi's catalog yet starts on Pi's own per-provider default and records it.
+			if (event?.reason === "startup" && changes.length <= 1 && !hasScopedCliModels() && !branch.some((entry: any) => entry.type === "message")) {
+				startupModel = readHostDefaultModel() ?? startupModel;
+			}
 			if (!explicitCli.thinking && config.reasoningLevel === "auto") desiredThinkingLevel = readThinkingLevel();
 		}
 		completionRouterContext = subagentChild ? undefined : ctx;

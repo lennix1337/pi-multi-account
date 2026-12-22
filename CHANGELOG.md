@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### An older model list no longer overwrites a newer one
+
+- After switching Claude accounts and running `rediscover`, a publication that had started earlier could write its older list over the new account's models in `models.json`, so the newest model disappeared from Pi. Every publication now waits its turn and reads the list when it writes. The case passed 2 of 8 runs before and 8 of 8 after.
+
+### New session keeps the default model
+
+- A session started before the accounts' models are published no longer stays on Pi's built-in fallback. At exit the extension removes its proxied models, so the next start could not find the saved default (`claude-opus-5-6`), opened on an older one and the extension took that as the user's choice. A fresh session with no message now goes to the saved default model; `--model`, `--models` and resumed sessions keep their own.
+
 ### Resume watchdog
 
 - A watchdog cancellation no longer starts another retry after a completed reply or mistakes Esc on a new prompt for its own abort. If Pi never reports the abort, the watchdog lets it expire even when the continuation call has already settled.

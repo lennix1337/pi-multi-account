@@ -4324,15 +4324,12 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		return ids;
 	}
 
-	let anthropicPublication: Promise<void> = Promise.resolve();
 
 	async function republishAnthropicIfChanged(ctx: any) {
 		const before = registryAnthropicModelOrder.join(",");
 		refreshRegistryAnthropicModels(ctx);
 		if (registryAnthropicModelOrder.join(",") === before) return;
-		const publication = anthropicPublication.then(() => publishProxiedSlots(ctx));
-		anthropicPublication = publication.catch(() => {});
-		await publication;
+		await publishProxiedSlots(ctx);
 	}
 
 	function anthropicCatalogAccountOf(entry: unknown): string {
@@ -10035,7 +10032,15 @@ ${note}` : basePrompt;
 		unprovisionOwnLoopbacks();
 	}
 
-	async function publishProxiedSlots(ctx: any): Promise<void> {
+	let slotPublication: Promise<void> = Promise.resolve();
+
+	function publishProxiedSlots(ctx: any): Promise<void> {
+		const publication = slotPublication.then(() => writeProxiedSlots(ctx));
+		slotPublication = publication.catch(() => {});
+		return publication;
+	}
+
+	async function writeProxiedSlots(ctx: any): Promise<void> {
 		if (!config.childProxy) return;
 		slotProxyContext = ctx ?? slotProxyContext;
 		const coordinator = slotProxyCoordinator;

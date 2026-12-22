@@ -15377,6 +15377,8 @@ test("a pending switch to one Claude account cannot cancel the catalog of the ne
 		await release();
 		for (let i = 0; i < 100 && !published().includes("claude-opus-5-7"); i++) await new Promise((r) => setTimeout(r, 20));
 		assert.ok(published().includes("claude-opus-5-7"), "the account switched to last keeps its own catalog");
+		await new Promise((r) => setTimeout(r, 400));
+		assert.ok(published().includes("claude-opus-5-7"), "a publication started earlier does not write its older list over it");
 
 		delete auth.anthropic;
 		writeFileSync(AUTH, JSON.stringify(auth));

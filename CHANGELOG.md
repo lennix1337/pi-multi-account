@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### The default model is back within a second of the start
+
+- At startup the extension looked for the saved default only after the usage checks (about 30 s when one of them times out), and it could still miss it: Pi reads `models.json` before the extension publishes the accounts' models there. The Claude model list now comes first and Pi rereads its files once before the extension gives up. On a real Pi 0.99.2 with a slow usage check, the default went from never restored to restored in about 0.2 s.
+
 ### An older model list no longer overwrites a newer one
 
 - After switching Claude accounts and running `rediscover`, a publication that had started earlier could write its older list over the new account's models in `models.json`, so the newest model disappeared from Pi. Every publication now waits its turn and reads the list when it writes. The case passed 2 of 8 runs before and 8 of 8 after.

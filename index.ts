@@ -6533,11 +6533,12 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		if (cursorReady) {
 			await cursorReady.catch(() => undefined);
 		}
-		let found = findModelIncludingHidden(
-			ctx,
-			intended.provider,
-			intended.id,
-		);
+		let found = findModelIncludingHidden(ctx, intended.provider, intended.id);
+		if (!found) {
+			// external: Pi reads models.json before this extension publishes the accounts' models there, and does not look again.
+			await Promise.resolve(ctx.modelRegistry.refresh?.({ allowNetwork: false })).catch(() => undefined);
+			found = findModelIncludingHidden(ctx, intended.provider, intended.id);
+		}
 		if (!found || !providerHasUsableAuth(ctx, intended.provider)) {
 			logEvent("remembered_model_unavailable", {
 				provider: intended.provider,
@@ -10469,6 +10470,13 @@ ${note}` : basePrompt;
 				"warning",
 			);
 		}
+		let modelRestored = false;
+		if (!subagentChild) {
+			await syncAnthropicModelCatalog(ctx);
+			if (sessionClosed || chainEpoch !== startEpoch) return;
+			modelRestored = await restoreRememberedModel(ctx);
+			if (sessionClosed || chainEpoch !== startEpoch) return;
+		}
 		await refreshAccountMetadata(ctx, { usage: !subagentChild, force: false });
 		if (sessionClosed || chainEpoch !== startEpoch) return;
 		// external: Pi restores the selected session model before extension catalogs finish registering.
@@ -10476,7 +10484,7 @@ ${note}` : basePrompt;
 		if (sessionClosed || chainEpoch !== startEpoch) return;
 		applyOnlyActiveFilter(ctx);
 		if (!subagentChild) {
-			await restoreRememberedModel(ctx);
+			if (!modelRestored) await restoreRememberedModel(ctx);
 			if (sessionClosed || chainEpoch !== startEpoch) return;
 			await ensureReadyModel(
 				ctx,

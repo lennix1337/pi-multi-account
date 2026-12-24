@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### A message sent while a new session opens no longer keeps it on the fallback model
+
+- A message that arrived in the first instants of a new session took control and cancelled the return to the saved default. The session stayed on Pi's built-in fallback (`claude-opus-5-5` instead of `claude-opus-5-6`) and every later reopen continued on it. The message now waits for the session's model, for at most 10 seconds.
+
 ### The default model is back within a second of the start
 
 - At startup the extension looked for the saved default only after the usage checks (about 30 s when one of them times out), and it could still miss it: Pi reads `models.json` before the extension publishes the accounts' models there. The Claude model list now comes first and Pi rereads its files once before the extension gives up. On a real Pi 0.99.2 with a slow usage check, the default went from never restored to restored in about 0.2 s.

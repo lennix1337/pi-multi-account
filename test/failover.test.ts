@@ -15177,7 +15177,7 @@ test("startup publishes Claude models the account lists but the host catalog lac
 	}
 });
 
-for (const [name, branch, expected] of [
+for (const [name, branch, expected, early] of [
 	["a new session goes to the saved default once its model is published", [
 		{ type: "model_change", provider: "anthropic", modelId: "claude-opus-5-5" },
 	], "claude-opus-5-6"],
@@ -15185,6 +15185,9 @@ for (const [name, branch, expected] of [
 		{ type: "model_change", provider: "anthropic", modelId: "claude-opus-5-5" },
 		{ type: "message", message: { role: "user", content: "oi" } },
 	], "claude-opus-5-5"],
+	["a message sent while a new session opens still gets the saved default", [
+		{ type: "model_change", provider: "anthropic", modelId: "claude-opus-5-5" },
+	], "claude-opus-5-6", true],
 ] as const) {
 	test(`startup on Pi's fallback model: ${name}`, async () => {
 		rmSync(MODELS, { force: true });
@@ -15206,7 +15209,12 @@ for (const [name, branch, expected] of [
 		});
 		t.ctx.sessionManager = { getBranch: () => [...branch], getSessionId: () => "fresh" };
 		try {
-			await t.fire("session_start", { reason: "startup" });
+			const opened = t.fire("session_start", { reason: "startup" });
+			if (early) {
+				await t.fire("before_agent_start");
+				assert.equal(t.ctx.model.id, expected, "the first turn already runs on it");
+			}
+			await opened;
 			assert.equal(t.ctx.model.id, expected);
 		} finally {
 			globalThis.fetch = originalFetch;

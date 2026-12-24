@@ -879,6 +879,7 @@ const TRANSIENT_AUTH_COOLDOWN_MS = 60 * 1000;
 const MAX_SAME_KEY_AUTH_FAILURES = 3;
 
 const RESUME_IDLE_TIMEOUT_MS = 90 * 1000;
+const STARTUP_MODEL_WAIT_MS = 10 * 1000;
 const STUCK_WATCHDOG_MS = 180 * 1000;
 // external: large Opus summaries can take more than three minutes.
 const COMPACTION_WATCHDOG_MS = 8 * 60 * 1000;
@@ -3298,6 +3299,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	let subagentChild = isSubagentChildProcess();
 	let hostOwnsSessionModel = false;
 	let startupModel: { provider: string; id: string } | undefined;
+	let startupModelSettled: Promise<void> | undefined;
 	const activationKey = Symbol.for("pi-multi-account:active-root-session");
 	const activations = globalThis as typeof globalThis & {
 		[activationKey]?: { owner: object; sessionId?: string; relinquish: () => void };
@@ -10367,7 +10369,23 @@ ${note}` : basePrompt;
 		return { canSwitch, canResume, seamlessResume };
 	}
 
+	async function waitForStartupModelBeforeTakingControl() {
+		if (startupModelSettled) await withTimeout(startupModelSettled, STARTUP_MODEL_WAIT_MS, "startup model").catch(() => undefined);
+	}
+
 	safeOn("session_start", async (event, ctx) => {
+		let settled = () => {};
+		startupModelSettled = new Promise((resolve) => {
+			settled = resolve;
+		});
+		try {
+			await openSession(event, ctx, settled);
+		} finally {
+			settled();
+		}
+	});
+
+	async function openSession(event: any, ctx: any, modelSettled: () => void) {
 		const startEpoch = ++chainEpoch;
 		sessionClosed = false;
 		hostOwnsSessionModel = typeof ctx?.sessionManager?.getBranch === "function";
@@ -10476,6 +10494,7 @@ ${note}` : basePrompt;
 			if (sessionClosed || chainEpoch !== startEpoch) return;
 			modelRestored = await restoreRememberedModel(ctx);
 			if (sessionClosed || chainEpoch !== startEpoch) return;
+			if (modelRestored) modelSettled();
 		}
 		await refreshAccountMetadata(ctx, { usage: !subagentChild, force: false });
 		if (sessionClosed || chainEpoch !== startEpoch) return;
@@ -10493,7 +10512,7 @@ ${note}` : basePrompt;
 		}
 		if (sessionClosed || chainEpoch !== startEpoch) return;
 		startUsageStatusTimer(ctx);
-	});
+	}
 
 	safeOn("session_shutdown", async (event, ctx) => {
 		chainEpoch++;
@@ -10587,6 +10606,7 @@ ${note}` : basePrompt;
 		const text =
 			typeof (event as any).text === "string" ? (event as any).text : "";
 		if (/^\s*[/!]/.test(text)) return { action: "continue" as const };
+		await waitForStartupModelBeforeTakingControl();
 		claimUserControl("interactive input", true);
 		userPromptStartsTurn = true;
 		noteRecoveryProgress();
@@ -10685,6 +10705,7 @@ ${note}` : basePrompt;
 			);
 			return;
 		}
+		await waitForStartupModelBeforeTakingControl();
 		claimUserControl("before agent start");
 		await ensureReadyModel(
 			ctx,

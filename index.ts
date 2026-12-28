@@ -15,6 +15,7 @@ import { commandArgumentsProblem } from "./command-arguments.ts";
 import { multiAccountCompletions, type AccountChoice } from "./command-completions.ts";
 import { mergeStateDeltas, mutateStateFile } from "./state-file-transaction.ts";
 import { normalizeModelPins, persistModelPin, validModelPinScope } from "./model-pins.ts";
+import { mainModelPolicy, hasFreshQuota, temporaryWake, type MainModelPolicy } from "./main-model-policy.ts";
 import { mutateConfigFile, mutateConfigFileAsync } from "./config-file-transaction.ts";
 import { replaceFileSync } from "./replace-file.ts";
 import { createHash } from "node:crypto";
@@ -332,6 +333,7 @@ type AnthropicOAuthAliasConfig = {
 };
 
 type ProviderFailoverConfig = {
+	mainModelPolicy?: MainModelPolicy<ReasoningLevel>;
 	enabled?: boolean;
 	autoContinue?: boolean;
 	resumeAfterAllAccountsRecover?: boolean;
@@ -445,6 +447,7 @@ type RuntimeConfig = Required<
 		| "compactionWatchdogMs"
 	>
 > & {
+	mainModelPolicy?: MainModelPolicy<ReasoningLevel>;
 	openaiCodexAliases: OpenAICodexAliasConfig[];
 	anthropicOAuthAliases: AnthropicOAuthAliasConfig[];
 	contextGuard: ContextGuardSettings;
@@ -1485,6 +1488,7 @@ function normalizeConfig(raw: ProviderFailoverConfig): RuntimeConfig {
 	];
 	return {
 		enabled: raw.enabled ?? true,
+		mainModelPolicy: mainModelPolicy(raw.mainModelPolicy, REASONING_LEVELS),
 		autoContinue: raw.autoContinue ?? true,
 		resumeAfterAllAccountsRecover:
 			raw.resumeAfterAllAccountsRecover ?? true,
@@ -3360,6 +3364,9 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	const pendingNativePublications = new Set<Promise<void>>();
 	let supersededRoot = false;
 	let manualRouteOwnsErrors = false;
+	const manualModelEntry = "provider-failover-manual-model";
+	let manualModelSelected = false;
+	let returningToPrimary = false;
 	const automaticFailoverEnabled = () => config.enabled && !subagentChild && !sessionClosed;
 	debugLogEnabled = config.debugLog;
 	let configuredFallbacks = config.fallbacks.slice();
@@ -5001,6 +5008,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			runBackground("rotation metadata refresh", ctx, async () => {
 				flushUsageTelemetry();
 				await refreshRotationUsage(ctx);
+				await returnToPrimary(ctx);
 				if (ctx?.isIdle?.() !== false) await syncCodexModelCatalog(ctx);
 				if (ctx?.isIdle?.() !== false) await syncOllamaModelCatalog(ctx);
 			});
@@ -5854,6 +5862,70 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		});
 	}
 
+	let activeWakeTarget: ModelRef | undefined;
+	if (config.mainModelPolicy?.optchatProfile) {
+		pi.events.on("optchat:wake-model", (event: any) => {
+			if (!automaticFailoverEnabled() || !event?.profile || event.profile !== config.mainModelPolicy?.optchatProfile) return;
+			if (typeof event.provider !== "string" || typeof event.model !== "string") return;
+			const target = ref(event.provider, event.model);
+			if (event.active === true) activeWakeTarget = target;
+			if (event.active === false && activeWakeTarget === target) activeWakeTarget = undefined;
+		});
+	}
+
+	function recordManualModel(model: RouteModelRef) {
+		if (!config.mainModelPolicy || !hostOwnsSessionModel || !automaticFailoverEnabled()) return;
+		pi.appendEntry(manualModelEntry, { provider: model.provider, id: model.id, profile: config.mainModelPolicy.optchatProfile });
+	}
+
+	function policyRoute(policy: MainModelPolicy<ReasoningLevel>, model: RouteModelRef) {
+		const family = classifyProvider(model.provider, config.qwenProvider);
+		return [policy.primary, policy.fallback].find(route => route.family === family && route.model === model.id);
+	}
+
+	type SessionPolicy = ReturnType<typeof sessionPolicy>;
+
+	function sessionPolicy(model: RouteModelRef | undefined) {
+		const policy = config.mainModelPolicy;
+		if (!policy || !model || !automaticFailoverEnabled() || manualModelSelected || hasExplicitCliSelection || hasScopedCliModels()) return;
+		const route = policyRoute(policy, model);
+		if (!route || activeWakeTarget || temporaryWake(policy.optchatProfile)) return;
+		return { ...policy, route };
+	}
+
+	function recoveredPrimary(provider: string, now: number) {
+		const usage = cachedUsage(provider);
+		return !!usage && (exhaustedUntilByProvider.get(provider) ?? 0) <= now &&
+			!usageUntrusted(provider, now) && !usageErrors.has(provider) &&
+			hasFreshQuota(usage, now, usageCacheTtl(provider)) &&
+			usage.fetchedAt > (limitStreakByProvider.get(provider)?.lastAt ?? 0);
+	}
+
+	function canReturnToPrimary(ctx: any, policy: NonNullable<SessionPolicy>) {
+		return policy.route === policy.fallback && !returningToPrimary && ctx.isIdle?.() && !ctx.hasPendingMessages?.() &&
+			!hasPendingResume() && !currentPromptSwitch && !continuationDispatchedForAgentTurn && !expectingInjectedContinuation &&
+			resumeWatchdog.state.phase === "idle" && !contextGuardContinuationPending && !contextGuardCompactionInFlight &&
+			!userAbortedChain && !recoveryArbiter.policyRefusalStopped && !isBreakerOpen() && !config.stayInFamily.includes(policy.route.family);
+	}
+
+	async function returnToPrimary(ctx: any) {
+		const policy = sessionPolicy(ctx.model);
+		if (!policy || !canReturnToPrimary(ctx, policy)) return;
+		const candidates = activeFallbacks().flatMap(target => {
+			const provider = parseTarget(target)?.provider;
+			if (!provider || classifyProvider(provider, config.qwenProvider) !== policy.primary.family) return [];
+			const { model, ready, now } = routeReadiness(ctx, { provider, id: policy.primary.model });
+			return ready && model.id === policy.primary.model && isAccountChatModel(model) && recoveredPrimary(provider, now) ? [model] : [];
+		});
+		if (!candidates.length) return;
+		returningToPrimary = true;
+		try {
+			await activateFallback(ctx, ctx.model, candidates, "primary quota available", { armContinuation: false, policy });
+		} finally {
+			returningToPrimary = false;
+		}
+	}
+
 	function findFallbackModels(
 		ctx: any,
 		currentModel: any,
@@ -5861,6 +5933,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			availableNowOnly?: boolean;
 			includeCurrent?: boolean;
 			manualRoundRobin?: boolean;
+			policy?: SessionPolicy;
 			excludeProviders?: Set<string>;
 			preserveQualityBand?: boolean;
 			ignoreSavedDefault?: boolean;
@@ -5879,11 +5952,23 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		type Scored = ScoredRouteCandidate<any>;
 		const scored: Scored[] = [];
 		const seen = new Set<string>();
+		const { policy } = options;
 		const currentGroupId = currentModel?.provider ? accountGroup(currentModel.provider, config.qwenProvider) : undefined;
 		const lockedGroup = currentGroupId && config.stayInFamily.includes(currentGroupId) ? currentGroupId : undefined;
 
 		for (let i = 0; i < fallbacks.length; i++) {
-			let models = resolveTargets(ctx, fallbacks[i], currentModel, false, options.ignoreSavedDefault === true).filter(
+			let target = fallbacks[i];
+			if (policy) {
+				const provider = parseTarget(target)?.provider;
+				if (!provider) continue;
+				const family = classifyProvider(provider, config.qwenProvider);
+				const route = [policy.primary, policy.fallback].find(route => route.family === family);
+				if (!route) continue;
+				if (route === policy.primary && policy.route === policy.fallback &&
+					(!canReturnToPrimary(ctx, policy) || !recoveredPrimary(provider, now))) continue;
+				target = ref(provider, route.model);
+			}
+			let models = resolveTargets(ctx, target, currentModel, false, options.ignoreSavedDefault === true).filter(
 				(model: any) =>
 					!options.excludeProviders?.has(model.provider) &&
 					(!lockedGroup || accountGroup(model.provider, config.qwenProvider) === lockedGroup) &&
@@ -5893,6 +5978,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			const sourceBand = modelQualityBand(currentModel?.id, currentModel?.provider);
 			const sourceExceptional = apexIdentity(currentModel?.id);
 			models = models.filter((model: any) => {
+				if (policy) return ref(model.provider, model.id) === target;
 				if (!pinQualityCompatible(model, currentModel)) return false;
 				if (!options.ignoreSavedDefault && !pinnedModelForProvider(model.provider) && sameModelIdentity(model.id, savedDefaultForProvider(model.provider))) {
 					return explicitlyAllowsPaidApexFallback(model, currentModel);
@@ -6030,6 +6116,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 	function announceManualChoice(ctx: any) {
 		const model = ctx.model;
 		if (!model?.provider || !model?.id) return;
+		recordManualModel(model);
 		pinManualChoice(model.provider);
 		const now = Date.now();
 		const until = providerRecoveryAt(model.provider, now, {
@@ -6055,7 +6142,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		sourceModel: any,
 		candidates: any[],
 		reason: string,
-		options: { armContinuation?: boolean; manual?: boolean } = {},
+		options: { armContinuation?: boolean; manual?: boolean; policy?: SessionPolicy } = {},
 	) {
 		if (!options.manual && (isFailoverExempt(sourceModel?.provider) || isFailoverExempt(ctx.model?.provider))) return false;
 		const activationEpoch = chainEpoch;
@@ -6125,6 +6212,8 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 				modelPreferenceChanged = true;
 				rememberUserModel(ctx.model ?? fallback);
 			}
+			const route = options.policy && policyRoute(options.policy, fallback);
+			if (route) desiredThinkingLevel = route.thinking;
 			restoreDesiredThinking(ctx);
 			applyOnlyActiveFilter(ctx, fallback.provider);
 			setLastProbe(fallback.provider);
@@ -6132,7 +6221,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 				pinFailoverProbe(fallback.provider);
 			}
 			const warmupId =
-				!options.manual && options.armContinuation !== false
+				!route && !options.manual && options.armContinuation !== false
 					? await startFailoverWarmup(ctx, fallback)
 					: undefined;
 			if (stale()) return false;
@@ -6289,8 +6378,10 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		if (/auth (invalid|failure)/i.test(reason)) {
 			excludeProviders.add(failedModel.provider);
 		}
+		const policy = options.manual ? undefined : sessionPolicy(failedModel);
 		const candidates = findFallbackModels(ctx, failedModel, {
 			availableNowOnly: !options.manual,
+			policy,
 			manualRoundRobin: options.manual,
 			excludeProviders: excludeProviders.size > 0 ? excludeProviders : undefined,
 			preserveQualityBand: true,
@@ -6343,7 +6434,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			failedModel,
 			candidates,
 			reason,
-			{ armContinuation: !options.manual, manual: options.manual },
+			{ armContinuation: !options.manual, manual: options.manual, policy },
 		);
 		if (switchEpoch !== chainEpoch || userAbortedChain || ctx.signal?.aborted) return false;
 		if (
@@ -6432,6 +6523,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		}
 		if (
 			findFallbackModels(ctx, model, {
+				policy: sessionPolicy(model),
 				availableNowOnly: true,
 				includeCurrent: true,
 				preserveQualityBand: true,
@@ -6614,7 +6706,9 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			markFailoverPinUsed(ctx.model?.provider);
 			return true;
 		}
+		const policy = sessionPolicy(ctx.model);
 		const candidates = findFallbackModels(ctx, ctx.model, {
+			policy,
 			availableNowOnly: true,
 			includeCurrent: true,
 			preserveQualityBand: true,
@@ -6622,6 +6716,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		if (candidates.length === 0) return false;
 		return activateFallback(ctx, ctx.model, candidates, reason, {
 			armContinuation: false,
+			policy,
 		});
 	}
 
@@ -7492,7 +7587,10 @@ ${note}` : basePrompt;
 			contextGuardWantsCompaction = false;
 			contextGuardContinuationPending = false;
 		}
-		if (reason.startsWith("manual")) manualRouteOwnsErrors = true;
+		if (reason.startsWith("manual")) {
+			manualRouteOwnsErrors = true;
+			manualModelSelected = true;
+		}
 		autoContinuesThisPrompt = 0;
 		resetGovernor();
 		startFreshFailoverChain();
@@ -7723,7 +7821,9 @@ ${note}` : basePrompt;
 			(exhaustedUntilByModel.get(sourceRef) ?? 0) <= now &&
 			providerHasUsableAuth(ctx, sourceModel.provider) &&
 			!isInvalidated(sourceModel.provider);
+		const policy = sessionPolicy(sourceModel);
 		const candidates = findFallbackModels(ctx, sourceModel, {
+			policy,
 			availableNowOnly: true,
 			includeCurrent: false,
 			preserveQualityBand: true,
@@ -7788,6 +7888,7 @@ ${note}` : basePrompt;
 				sourceModel,
 				otherCandidates,
 				reason,
+				{ policy },
 			);
 			if (epoch !== chainEpoch) return;
 			if (!switched || !currentPromptSwitch) {
@@ -7936,6 +8037,7 @@ ${note}` : basePrompt;
 
 	function nextModelAvailabilityDelayMs(ctx: any): number | undefined {
 		const candidates = findFallbackModels(ctx, ctx.model, {
+			policy: sessionPolicy(ctx.model),
 			includeCurrent: true,
 		});
 		if (candidates.length === 0) return undefined;
@@ -8670,6 +8772,7 @@ ${note}` : basePrompt;
 			) {
 				modelPreferenceChanged = true;
 				rememberUserModel(ctx.model);
+				recordManualModel(ctx.model);
 				ctx.ui.notify(
 					`pi-multi-account: already on the best available account (${ctx.model.provider}/${ctx.model.id})`,
 					"info",
@@ -10407,13 +10510,19 @@ ${note}` : basePrompt;
 		}
 		if (!subagentChild) joinSharedProxy(sessionId);
 		startupModel = ctx?.model;
+		manualModelSelected = false;
 		if (hostOwnsSessionModel && !subagentChild) {
 			const branch = ctx.sessionManager.getBranch();
 			const changes = branch.filter((entry: any) => entry.type === "model_change");
 			const last = changes.at(-1);
 			if (last?.provider && last?.modelId) startupModel = { provider: last.provider, id: last.modelId };
+			if (config.mainModelPolicy && startupModel) {
+				const choice = branch.findLast((entry: any) => entry.type === "custom" && entry.customType === manualModelEntry)?.data;
+				manualModelSelected = !!choice && choice.profile === config.mainModelPolicy.optchatProfile &&
+					((choice.provider === startupModel.provider && choice.id === startupModel.id) || temporaryWake(choice.profile));
+			}
 			// external: a new session whose default model is not in Pi's catalog yet starts on Pi's own per-provider default and records it.
-			if (event?.reason === "startup" && changes.length <= 1 && !hasScopedCliModels() && !branch.some((entry: any) => entry.type === "message")) {
+			if (!manualModelSelected && event?.reason === "startup" && changes.length <= 1 && !hasScopedCliModels() && !branch.some((entry: any) => entry.type === "message")) {
 				startupModel = readHostDefaultModel() ?? startupModel;
 			}
 			if (!explicitCli.thinking && config.reasoningLevel === "auto") desiredThinkingLevel = readThinkingLevel();
@@ -10494,6 +10603,11 @@ ${note}` : basePrompt;
 			if (sessionClosed || chainEpoch !== startEpoch) return;
 			modelRestored = await restoreRememberedModel(ctx);
 			if (sessionClosed || chainEpoch !== startEpoch) return;
+			const route = sessionPolicy(ctx.model)?.route;
+			if (route) {
+				desiredThinkingLevel = route.thinking;
+				restoreDesiredThinking(ctx);
+			}
 			if (modelRestored) modelSettled();
 		}
 		await refreshAccountMetadata(ctx, { usage: !subagentChild, force: false });
@@ -10509,6 +10623,7 @@ ${note}` : basePrompt;
 				ctx,
 				"startup preflight: selected account unavailable",
 			);
+			await returnToPrimary(ctx);
 		}
 		if (sessionClosed || chainEpoch !== startEpoch) return;
 		startUsageStatusTimer(ctx);
@@ -10775,6 +10890,10 @@ ${note}` : basePrompt;
 			return;
 		}
 		lastObservedThinkingLevel = appliedLevel;
+		if (activeWakeTarget === modelKey) {
+			desiredThinkingLevel = appliedLevel;
+			return;
+		}
 		thinkingPreferenceChanged = true;
 		desiredThinkingLevel = appliedLevel;
 		thinkingClamp = undefined;
@@ -10826,6 +10945,10 @@ ${note}` : basePrompt;
 			return;
 		}
 		if ((event as any).source === "restore") return;
+		if (event.source === "set" && activeWakeTarget === selected) {
+			desiredThinkingLevel = appliedThinkingLevel;
+			return;
+		}
 		if (config.reasoningLevel === "auto" && !explicitCli.thinking && appliedThinkingLevel) {
 			desiredThinkingLevel = appliedThinkingLevel;
 			thinkingClamp = undefined;
@@ -10834,6 +10957,7 @@ ${note}` : basePrompt;
 		pendingWarmupUpgrade = undefined;
 		rememberUserModel(model);
 		claimUserControl("manual model selection", true);
+		recordManualModel(model);
 	});
 
 	safeOn("after_provider_response", (event, ctx) => {
@@ -11117,6 +11241,8 @@ ${note}` : basePrompt;
 			}
 		}
 	});
+
+	safeOn("agent_settled", (_event, ctx) => returnToPrimary(ctx));
 
 	safeOn("agent_end", async (event, ctx) => {
 		const recoveryLease = continuationRecoveryLease ?? contextGuardRecoveryLease;

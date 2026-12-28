@@ -312,6 +312,7 @@ function setup(opts: {
 	accounts?: Account;
 	current?: { provider: string; id: string };
 	sessionId?: string;
+	branch?: Record<string, unknown>[];
 	config?: Record<string, unknown>;
 	idle?: boolean;
 	aborted?: boolean;
@@ -680,6 +681,7 @@ function setup(opts: {
 			if (opts.checkProxyAuth && config?.baseUrl?.startsWith("http://127.0.0.1:") && !config.apiKey) return false;
 			if (opts.setModelBlocks) await opts.setModelBlocks();
 			ctx.model = mkModel(model.provider, model.id);
+			opts.branch?.push({ type: "model_change", provider: model.provider, modelId: model.id });
 			// external: Pi clamps thinking level before model_select.
 			const previousThinkingLevel = sessionThinkingLevel;
 			sessionThinkingLevel = opts.modelSetThinkingLevel ?? clampThinking(sessionThinkingLevel);
@@ -716,7 +718,7 @@ function setup(opts: {
 			if (opts.continueThrows) throw new Error(opts.continueThrows);
 			if (opts.continueBlocks) await opts.continueBlocks();
 		},
-		appendEntry: () => {},
+		appendEntry: (customType: string, data: unknown) => opts.branch?.push({ type: "custom", customType, data }),
 		getThinkingLevel: () => sessionThinkingLevel,
 		setThinkingLevel: (level: string) => {
 			rec.thinkingLevels.push(level);
@@ -1909,6 +1911,213 @@ test("cross-family failover picks the target provider's default model, not the s
 	});
 	await finishError(t, "anthropic", "claude-opus-4-8", "429 rate_limit_error");
 	assert.deepEqual(t.rec.setModels, ["openai-codex/gpt-5.5"]);
+});
+
+const opus = { provider: "anthropic", id: "claude-opus-5-6" };
+const astra = { provider: "openai-codex-account-2", id: "gpt-6.3-astra" };
+const mainModelPolicy = {
+	primary: { family: "anthropic", model: opus.id, thinking: "medium" },
+	fallback: { family: "openai-codex", model: astra.id, thinking: "low" },
+};
+
+function mainSession(current: typeof opus, extra: Parameters<typeof setup>[0] = {}) {
+	const t = setup({
+		accounts: { ...TWO_ACCOUNTS, "openai-codex": { type: "oauth", access: "c", refresh: "cr", accountId: "codex-1" } },
+		current,
+		hostCodexModels: ["gpt-5.5", astra.id],
+		hostModelsByProvider: { anthropic: [opus.id] },
+		modelSetThinkingLevel: "high",
+		...extra,
+		config: { mainModelPolicy, childProxy: false, ...extra.config },
+	});
+	t.ctx.sessionManager.getBranch = () => extra.branch ?? [{ type: "model_change", provider: current.provider, modelId: current.id }];
+	return t;
+}
+
+function primaryReading(usedPercent: number, age = 0, weekly = 20) {
+	const resetAt = Date.now() + 3600000;
+	return {
+		stateVersion: 5,
+		usageByProvider: { anthropic: {
+			provider: "anthropic", family: "anthropic", fetchedAt: Date.now() - age,
+			primary: { usedPercent, resetAt }, secondary: { usedPercent: weekly, resetAt },
+		} },
+	};
+}
+
+test("main model policy: startup on the fallback needs current quota in both windows and an idle main session", async () => {
+	for (const [name, opts, expected] of [
+		["fresh", { seedState: primaryReading(10) }, opus],
+		["full", { seedState: primaryReading(100) }, astra],
+		["weekly full", { seedState: primaryReading(10, 0, 100) }, astra],
+		["stale", { seedState: primaryReading(10, 86400000) }, astra],
+		["child", { seedState: primaryReading(10), subagentChild: true }, astra],
+		["busy", { seedState: primaryReading(10), idle: false }, astra],
+		["CLI", { seedState: primaryReading(10), cliArgs: ["--model", astra.id] }, astra],
+		["other profile", { seedState: primaryReading(10), config: { mainModelPolicy: { ...mainModelPolicy, optchatProfile: "unrelated" } } }, astra],
+		["family lock", { seedState: primaryReading(10), config: { stayInFamily: ["openai-codex"] } }, astra],
+	] as [string, Parameters<typeof setup>[0], typeof opus][]) {
+		const t = mainSession(astra, opts);
+		await t.fire("session_start");
+		assert.deepEqual(t.ctx.model, expected, name);
+		if (name === "full") assert.equal(t.thinkingLevel(), "low");
+		if (name === "fresh") assert.equal(t.thinkingLevel(), "medium");
+		assert.equal(t.rec.continueCalls.length, 0);
+		await t.fire("session_shutdown");
+	}
+});
+
+test("main model policy: preflight skips a spent primary and the unavailable fallback account", async () => {
+	const t = mainSession(opus, {
+		seedState: { ...primaryReading(100), exhaustedUntilByProvider: { [astra.provider]: Date.now() + 3600000 } },
+	});
+	await t.fire("session_start");
+	assert.deepEqual(t.ctx.model, { provider: "openai-codex", id: astra.id });
+	assert.equal(t.thinkingLevel(), "low");
+	assert.equal(t.rec.continueCalls.length, 0);
+	await t.fire("session_shutdown");
+});
+
+test("main model policy: an unrelated source keeps ordinary warm-up and thinking on a paired destination", async () => {
+	const t = warmupSetup({
+		mainModelPolicy: { ...mainModelPolicy, primary: { ...mainModelPolicy.primary, model: "claude-opus-5-5" } },
+		failoverWarmupModels: { anthropic: "claude-haiku-5-5" },
+	});
+	await t.fire("session_start");
+	await finishError(t, astra.provider, "gpt-5.6-sol", "You have hit your ChatGPT usage limit (team plan).");
+	assert.equal(t.ctx.model.id, "claude-haiku-5-5");
+	await t.fire("message_end", { message: assistantReply("anthropic", "claude-haiku-5-5") });
+	assert.equal(t.ctx.model.id, "claude-opus-5-5");
+	assert.equal(t.thinkingLevel(), "high");
+	await t.fire("session_shutdown");
+});
+
+test("main model policy: a fallback 429 cannot return to primary over queued work", async () => {
+	const t = mainSession(astra, {
+		seedState: { ...primaryReading(10), exhaustedUntilByProvider: { "openai-codex": Date.now() + 3600000 } },
+	});
+	t.ctx.hasPendingMessages = () => true;
+	await t.fire("session_start");
+	assert.deepEqual(t.ctx.model, astra);
+	await t.fire("agent_start");
+	await finishError(t, astra.provider, astra.id, "You have hit your ChatGPT usage limit (team plan).");
+	assert.deepEqual(t.ctx.model, astra);
+	assert.equal(t.rec.continueCalls.length, 0);
+	await t.fire("session_shutdown");
+});
+
+test("main model policy: a final 429 resumes on the available exact fallback and returns only after idle recovery", async (context) => {
+	await shutDownLiveFixtures();
+	context.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+	let used = 50;
+	context.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+		if (String(input).includes("/oauth/usage")) return Response.json({
+			five_hour: { utilization: used, resets_at: new Date(Date.now() + 3600000).toISOString() },
+		});
+		return new Response("", { status: 503 });
+	});
+	const t = mainSession(opus, { config: { showUsage: true }, seedCooldownsMsFromNow: { "openai-codex": 3600000 } });
+	await t.fire("session_start");
+	assert.equal(t.thinkingLevel(), "medium");
+	await t.fire("agent_start");
+	used = 100;
+	await finishError(t, opus.provider, opus.id, '429 {"type":"rate_limit_error"}');
+	assert.deepEqual(t.rec.setModels, [`${astra.provider}/${astra.id}`]);
+	assert.equal(t.thinkingLevel(), "low");
+	assert.equal(t.rec.continueCalls.length, 1);
+	await t.fire("agent_start");
+	t.setIdle(false);
+	used = 10;
+	context.mock.timers.tick(660000);
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(t.readState().usageByProvider.anthropic.primary.usedPercent, 10);
+	assert.deepEqual(t.ctx.model, astra);
+	t.setIdle(true);
+	await t.fire("agent_end", { messages: [] });
+	await t.fire("agent_settled");
+	assert.deepEqual(t.ctx.model, opus);
+	assert.equal(t.thinkingLevel(), "medium");
+	assert.equal(t.rec.continueCalls.length, 1);
+	assert.equal(t.rec.aborts, 0);
+	await t.fire("session_shutdown");
+});
+
+test("main model policy: reopening a branch distinguishes a manual fallback from automatic failover", async () => {
+	for (const origin of ["manual", "switch", "automatic"]) {
+		const branch: Record<string, unknown>[] = [{ type: "model_change", provider: opus.provider, modelId: opus.id }];
+		const first = mainSession(opus, { branch, seedCooldownsMsFromNow: { "openai-codex": 3600000 } });
+		await first.fire("session_start");
+		if (origin === "manual") await first.setModel(astra.provider, astra.id);
+		else if (origin === "switch") await first.command(`switch ${astra.provider}/${astra.id}`);
+		else await finishError(first, opus.provider, opus.id, '429 {"type":"rate_limit_error"}');
+		assert.deepEqual(first.ctx.model, astra, origin);
+		await first.fire("session_shutdown");
+		const reopened = mainSession(astra, { branch, seedState: primaryReading(10), thinkingLevel: "high" });
+		await reopened.fire("session_start", { reason: "startup" });
+		await reopened.fire("agent_settled");
+		assert.deepEqual(reopened.ctx.model, origin === "automatic" ? opus : astra, origin);
+		assert.equal(reopened.thinkingLevel(), origin === "automatic" ? "medium" : "high", origin);
+		await reopened.fire("session_shutdown");
+	}
+});
+
+test("main model policy: start on fallback, respect a temporary wake and leave a manual selection alone", async context => {
+	const original = process.env;
+	const optchatProfile = "example";
+	process.env = { ...original, OPTCHAT_PROFILE: optchatProfile, OPTCHAT_HOME: AGENT_DIR };
+	context.after(() => { process.env = original; });
+	const dir = join(AGENT_DIR, "profiles", optchatProfile);
+	mkdirSync(dir, { recursive: true });
+	const wakeRestoreFile = join(dir, "wake-restore.json");
+	const sonnet = { provider: "anthropic", id: "claude-sonnet-5" };
+	for (const manual of [false, true]) {
+		const branch: Record<string, unknown>[] = [{ type: "model_change", provider: astra.provider, modelId: astra.id }];
+		const opts = { branch, config: { mainModelPolicy: { ...mainModelPolicy, optchatProfile } }, seedState: primaryReading(10) };
+		let t = mainSession(astra, opts);
+		async function select(model: typeof astra, level: string, profile = optchatProfile) {
+			const target = { profile, provider: model.provider, model: model.id };
+			t.emitBus("optchat:wake-model", { ...target, active: true });
+			await t.setModel(model.provider, model.id);
+			t.userSetsThinking(level);
+			await t.fire("thinking_level_select", { level, previousLevel: "high" });
+			t.emitBus("optchat:wake-model", { ...target, active: false });
+		}
+		writeFileSync(wakeRestoreFile, "");
+		try {
+			await t.fire("session_start");
+			await t.fire("agent_settled");
+			assert.deepEqual(t.ctx.model, astra);
+			await select(sonnet, "medium");
+			if (manual) await t.setModel(astra.provider, astra.id);
+			else await select(astra, "low");
+		} finally {
+			rmSync(wakeRestoreFile, { force: true });
+		}
+		await t.fire("agent_settled");
+		assert.deepEqual(t.ctx.model, manual ? astra : opus);
+		assert.equal(t.thinkingLevel(), manual ? "high" : "medium");
+		if (manual) {
+			writeFileSync(wakeRestoreFile, "");
+			try {
+				await select(sonnet, "medium");
+				await t.fire("session_shutdown");
+				t = mainSession(sonnet, opts);
+				await t.fire("session_start");
+				await select(astra, "high");
+			} finally {
+				rmSync(wakeRestoreFile, { force: true });
+			}
+			await t.fire("agent_settled");
+			assert.deepEqual(t.ctx.model, astra, "reload during a wake preserves the manual main model");
+		} else {
+			await select(astra, "high", "different");
+			await t.fire("agent_settled");
+			await t.fire("before_agent_start");
+			assert.deepEqual(t.ctx.model, astra);
+			assert.equal(t.thinkingLevel(), "high");
+		}
+		await t.fire("session_shutdown");
+	}
 });
 
 test("stayInFamily keeps a limited Claude session on Claude accounts and never hands it to Codex", async () => {

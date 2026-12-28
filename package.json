@@ -52,6 +52,7 @@
     "replace-file.ts",
     "model-catalog.ts",
     "model-pins.ts",
+    "main-model-policy.ts",
     "usage.ts",
     "cursor-bridge.ts",
     "cursor-model-name.ts",

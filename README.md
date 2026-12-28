@@ -227,6 +227,7 @@ A default config is created at `~/.pi/agent/provider-failover.json` on first run
 | `includeOllama` | `true` | Include Ollama (local) accounts. |
 | `neverFailoverProviders` | `[]` | Provider ids to never automatically fail away from, e.g. `["my-provider"]`. Foreground startup/input preflights, pending retries, and compaction leave these routes to Pi even with stale cooldowns. Manual switches remain allowed. For **unmanaged** providers that run their own retry logic (typically a companion extension owning retries for that provider) — switching accounts underneath it would fight those retries. Managed accounts still cool and rotate normally. |
 | `stayInFamily` | `[]` | Account families a session never fails over out of, e.g. `["anthropic"]`. A limited session moves only to another account of the same family, or waits for one to recover. Manual switches remain allowed. |
+| `mainModelPolicy` | unset | Optional pair of exact models and thinking levels for the main session. See below. |
 | `includeCursor` | `true` | Include Cursor subscription accounts. The Cursor provider is a separate, optional repo — until it is cloned this setting does nothing at all: no cursor login slot is offered and no warning is printed. Run `/multi-account add cursor` to get the install instructions. |
 | `childProxy` | `true` | Serve OAuth rotation slots to processes that do not load this extension (a memory extension consolidating its notes, an external CLI, any `pi -p --no-extensions` call) through a loopback route this process owns. A bare child launched without `--model` inherits Pi's **saved global default**, which since Pi 0.84.3 intentionally may differ from this session's live rotation; an explicitly pinned child uses its requested slot. Without a usable publication either form can fail authentication and fall back to whichever provider Pi finds first. The published route carries a non-secret placeholder; the real credential never leaves the parent. |
 | `providerOrder` | `["anthropic","openai-codex","qwen","ollama"]` | Preferred family order in the rotation. |
@@ -264,6 +265,27 @@ The same file holds each account's last usage reading (`usageByProvider`). Codex
 ### Session model ownership
 
 Requires the supported Agent Pi versions listed above. Pi's session branch and explicit SDK/CLI launch model are authoritative. Shared account telemetry and legacy `lastUserModel` / `lastUserThinkingLevel` state cannot replace another pane's live selection, and shutdown does not publish that selection as a global default. Cold-catalog repair uses this session's model history once at startup. Configure Pi's saved default explicitly for new sessions.
+
+### Main-session quota failover and return
+
+To use one exact model on each of the Anthropic and Codex account families, merge these keys into `provider-failover.json`:
+
+```json
+{
+  "mainModelPolicy": {
+    "primary": { "family": "anthropic", "model": "claude-opus-5-6", "thinking": "medium" },
+    "fallback": { "family": "openai-codex", "model": "gpt-6.3-astra", "thinking": "low" }
+  },
+  "showUsage": true,
+  "reasoningLevel": "auto"
+}
+```
+
+Leave both families out of `stayInFamily` to allow switching in both directions. With this policy, automatic foreground routing from either model uses only the named pair, including numbered accounts. The pair explicitly authorizes crossing quality bands and skips warm-up models. Other models, background completions and child sessions retain their usual routing. A manual model choice suspends the policy for the rest of the session. Pi records the choice on that session branch, so reopening it on the chosen model preserves the override. Other sessions and automatic failovers do not share it. Explicit CLI model or thinking selections also take precedence.
+
+A quota refusal can continue the task on an available account. The session returns to the primary only when idle, with no queued work or recovery in progress, and with a recent quota reading showing room in every reported window. The extension checks at startup (even on the fallback), after a turn settles and during normal usage refreshes. Keep `showUsage` on for periodic quota readings. Returning does not send a prompt.
+
+For OptChat only, add `"optchatProfile": "example"` inside `mainModelPolicy` to restrict it to the matching `OPTCHAT_PROFILE`. This also pauses the policy while the profile has `wake-restore.json`. OptChat must emit `optchat:wake-model` with `{ profile, provider, model, active: true }` before each temporary switch and restoration, then `active: false` after setting the thinking level, including on failure. This distinguishes temporary changes from manual choices of the same model. Without `optchatProfile`, no wake file or event is used.
 
 ### Host-owned background completions
 

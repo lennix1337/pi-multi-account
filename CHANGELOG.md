@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Optional main-session quota failover and return
+
+- `mainModelPolicy` selects exact Anthropic and Codex models with separate thinking levels. An idle session can return to the primary after a fresh quota reading, even if it opened on the fallback. Manual choices take precedence. An optional OptChat profile distinguishes temporary wake switches from manual choices.
+
 ### A message sent while a new session opens no longer keeps it on the fallback model
 
 - A message that arrived in the first instants of a new session took control and cancelled the return to the saved default. The session stayed on Pi's built-in fallback (`claude-opus-5-5` instead of `claude-opus-5-6`) and every later reopen continued on it. The message now waits for the session's model, for at most 10 seconds.

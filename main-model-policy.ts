@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { UsageSnapshot } from "./usage.ts";
@@ -15,15 +15,31 @@ export type MainModelPolicy<Level> = {
 	optchatProfile?: string;
 };
 
-export function mainModelPolicy<Level>(policy: MainModelPolicy<Level> | undefined, levels: Level[]) {
-	if (!policy) return;
+const profileFile = (profile: string, name: string) => join(process.env.OPTCHAT_HOME ?? join(homedir(), ".optchat"), "profiles", profile, name);
+
+function teamFallback<Level>(profile: string, primary: Route<Level>): Route<Level> | undefined {
+	try {
+		const { teamModel } = JSON.parse(readFileSync(profileFile(profile, "config.json"), "utf8"));
+		const family = primary.family === "anthropic" ? "openai-codex" : "anthropic";
+		const choice = teamModel.find((entry: { provider: string }) => entry.provider === family);
+		return choice && { family, model: choice.model, thinking: choice.thinking };
+	} catch {
+		return;
+	}
+}
+
+/** The validated pair. Without a `fallback`, the other family's entry in the OptChat profile's `teamModel` is used. */
+export function mainModelPolicy<Level>(raw: Omit<MainModelPolicy<Level>, "fallback"> & { fallback?: Route<Level> } | undefined, levels: Level[]): MainModelPolicy<Level> | undefined {
+	if (!raw) return;
 	const valid = (route: Route<Level>) =>
 		(route?.family === "anthropic" || route?.family === "openai-codex") &&
 		typeof route.model === "string" && route.model.trim() && levels.includes(route.thinking);
-	if (!valid(policy.primary) || !valid(policy.fallback) || policy.primary.family === policy.fallback.family) return;
-	const profile = policy.optchatProfile;
+	const profile = raw.optchatProfile;
 	if (profile !== undefined && (profile !== process.env.OPTCHAT_PROFILE || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(profile))) return;
-	return policy;
+	if (!valid(raw.primary)) return;
+	const fallback = raw.fallback ?? (profile ? teamFallback(profile, raw.primary) : undefined);
+	if (!fallback || !valid(fallback) || raw.primary.family === fallback.family) return;
+	return { ...raw, fallback };
 }
 
 export function hasFreshQuota(usage: UsageSnapshot, now: number, ttl: number) {
@@ -34,5 +50,5 @@ export function hasFreshQuota(usage: UsageSnapshot, now: number, ttl: number) {
 
 // external: OptChat keeps the record throughout the wake, including across reloads.
 export function temporaryWake(profile: string | undefined) {
-	return !!profile && existsSync(join(process.env.OPTCHAT_HOME ?? join(homedir(), ".optchat"), "profiles", profile, "wake-restore.json"));
+	return !!profile && existsSync(profileFile(profile, "wake-restore.json"));
 }

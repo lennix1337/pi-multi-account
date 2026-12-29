@@ -333,7 +333,7 @@ type AnthropicOAuthAliasConfig = {
 };
 
 type ProviderFailoverConfig = {
-	mainModelPolicy?: MainModelPolicy<ReasoningLevel>;
+	mainModelPolicy?: Parameters<typeof mainModelPolicy<ReasoningLevel>>[0];
 	enabled?: boolean;
 	autoContinue?: boolean;
 	resumeAfterAllAccountsRecover?: boolean;

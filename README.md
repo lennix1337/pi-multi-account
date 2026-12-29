@@ -285,7 +285,7 @@ Leave both families out of `stayInFamily` to allow switching in both directions.
 
 A quota refusal can continue the task on an available account. The session returns to the primary only when idle, with no queued work or recovery in progress, and with a recent quota reading showing room in every reported window. The extension checks at startup (even on the fallback), after a turn settles and during normal usage refreshes. Keep `showUsage` on for periodic quota readings. Returning does not send a prompt.
 
-For OptChat only, add `"optchatProfile": "example"` inside `mainModelPolicy` to restrict it to the matching `OPTCHAT_PROFILE`. This also pauses the policy while the profile has `wake-restore.json`. OptChat must emit `optchat:wake-model` with `{ profile, provider, model, active: true }` before each temporary switch and restoration, then `active: false` after setting the thinking level, including on failure. This distinguishes temporary changes from manual choices of the same model. Without `optchatProfile`, no wake file or event is used.
+For OptChat only, add `"optchatProfile": "example"` inside `mainModelPolicy` to restrict it to the matching `OPTCHAT_PROFILE`. Then `fallback` may be left out: the other family's entry in that profile's `teamModel` is used, so the model is named in one file. This also pauses the policy while the profile has `wake-restore.json`. OptChat must emit `optchat:wake-model` with `{ profile, provider, model, active: true }` before each temporary switch and restoration, then `active: false` after setting the thinking level, including on failure. This distinguishes temporary changes from manual choices of the same model. Without `optchatProfile`, no wake file or event is used.
 
 ### Host-owned background completions
 

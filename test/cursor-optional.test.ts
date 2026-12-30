@@ -159,9 +159,11 @@ function runSession(
 
 const BROKEN_PROVIDER =
 	'throw new Error("cursor-models-raw.json needs an import attribute of \\"type: json\\"");\n';
+let brokenResult: any;
+const brokenSession = () => (brokenResult ??= runSession(BROKEN_PROVIDER));
 
 test("a Cursor provider that fails to load cannot abort session_start", () => {
-	const result = runSession(BROKEN_PROVIDER);
+	const result = brokenSession();
 	assert.equal(
 		result.sessionStartCompleted,
 		true,
@@ -175,13 +177,13 @@ test("a Cursor provider that fails to load cannot abort session_start", () => {
 });
 
 test("a Cursor provider that fails to load never escapes as an unhandled rejection", () => {
-	const result = runSession(BROKEN_PROVIDER);
+	const result = brokenSession();
 	// external: Node may terminate the process on an unhandled rejection.
 	assert.deepEqual(result.rejections, []);
 });
 
 test("a Cursor provider that fails to load is reported once, not silently swallowed", () => {
-	const result = runSession(BROKEN_PROVIDER);
+	const result = brokenSession();
 	assert.equal(result.cursorNotices, 1);
 	assert.equal(result.loggedFailure, true);
 });

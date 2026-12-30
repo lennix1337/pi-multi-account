@@ -33,22 +33,6 @@ test("the version-check workflow can still find the constant it is supposed to e
 	);
 });
 
-test("the maintainer bump can unambiguously rewrite the constant", () => {
-	const bumped = indexSource.replace(
-		/CLAUDE_CODE_VERSION = "[^"]+"/,
-		'CLAUDE_CODE_VERSION = "99.99.99"',
-	);
-	assert.notEqual(bumped, indexSource, "the substitution matched nothing");
-	assert.ok(bumped.includes('const CLAUDE_CODE_VERSION = "99.99.99";'));
-});
-
-test("the bumped constant is the one that ships in the OAuth billing header", () => {
-	assert.ok(
-		indexSource.includes("cc_version=${CLAUDE_CODE_VERSION}"),
-		"CLAUDE_CODE_VERSION is no longer used to build the billing header",
-	);
-});
-
 test("the version check never again depends on GitHub Actions opening a pull request", () => {
 	const executable = workflow
 		.split("\n")

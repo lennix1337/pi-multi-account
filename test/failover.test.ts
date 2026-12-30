@@ -29,7 +29,7 @@ function usesModernAgentContext(version: string): boolean {
 
 const AGENT_DIR = mkdtempSync(join(tmpdir(), "pmacct-test-"));
 process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
-delete process.env.AGY_BIN;
+process.env.AGY_BIN = join(AGENT_DIR, "agy-not-installed");
 const SLOT_PROXY_PORT_POOL = await Promise.all(
 	Array.from({ length: 1024 }, async () => {
 		const server = createServer();
@@ -3256,7 +3256,7 @@ test("a user prompt arriving during an automatic turn is queued as a follow-up i
 });
 
 
-test("Esc abort stops the chain and clears pending resume", async () => {
+fakeClockTest("Esc abort stops the chain and clears pending resume", async () => {
 	const t = setup({
 		accounts: ONE_ACCOUNT,
 		current: { provider: "anthropic", id: "claude-opus-4-8" },
@@ -3273,7 +3273,7 @@ test("Esc abort stops the chain and clears pending resume", async () => {
 	});
 	assert.equal(t.rec.sent.length, 0);
 	assert.ok(!t.readState().pendingFrom);
-	await new Promise((resolve) => setTimeout(resolve, 1100));
+	await wait(1100);
 	assert.equal(
 		t.rec.sent.length,
 		0,
@@ -3281,7 +3281,7 @@ test("Esc abort stops the chain and clears pending resume", async () => {
 	);
 });
 
-test("all-limited work resumes in the same live session after cooldown", async () => {
+fakeClockTest("all-limited work resumes in the same live session after cooldown", async () => {
 	const t = setup({
 		accounts: ONE_ACCOUNT,
 		current: { provider: "anthropic", id: "claude-opus-4-8" },
@@ -3290,7 +3290,7 @@ test("all-limited work resumes in the same live session after cooldown", async (
 	await finishError(t, "anthropic", "claude-opus-4-8", "429 rate limit");
 	assert.equal(t.rec.sent.length, 0, "nothing is available immediately");
 	assert.ok(t.readState().pendingFrom && t.readState().pendingReason);
-	await new Promise((resolve) => setTimeout(resolve, 1200));
+	await wait(1200);
 	assert.equal(
 		t.rec.continueCalls.length,
 		1,
@@ -3352,7 +3352,7 @@ test("reloading config cancels an owned quota wake when the option is turned off
 	await t.fire("session_shutdown");
 });
 
-test("all-limited recovery polls provider availability even when the footer is hidden", async () => {
+fakeClockTest("all-limited recovery polls provider availability even when the footer is hidden", async () => {
 	const originalFetch = globalThis.fetch;
 	let probes = 0;
 	globalThis.fetch = (async () => {
@@ -3399,7 +3399,7 @@ test("all-limited recovery polls provider availability even when the footer is h
 	}
 });
 
-test("session shutdown cancels pending work permanently", async () => {
+fakeClockTest("session shutdown cancels pending work permanently", async () => {
 	const t = setup({
 		accounts: ONE_ACCOUNT,
 		current: { provider: "anthropic", id: "claude-opus-4-8" },
@@ -3407,7 +3407,7 @@ test("session shutdown cancels pending work permanently", async () => {
 	});
 	await finishError(t, "anthropic", "claude-opus-4-8", "429 rate limit");
 	await t.fire("session_shutdown", { reason: "quit" });
-	await new Promise((resolve) => setTimeout(resolve, 1100));
+	await wait(1100);
 	assert.equal(t.rec.sent.length, 0);
 	assert.ok(!t.readState().pendingFrom);
 });

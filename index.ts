@@ -678,6 +678,7 @@ type NativeModelEntry = {
 		output: number;
 		cacheRead: number;
 		cacheWrite: number;
+		tiers?: unknown[];
 	};
 	contextWindow?: number;
 	maxTokens?: number;
@@ -731,6 +732,7 @@ function nativeModelEntry(model: unknown): NativeModelEntry | undefined {
 				output: cost.output,
 				cacheRead: cost.cacheRead,
 				cacheWrite: cost.cacheWrite,
+				...(Array.isArray(cost.tiers) ? { tiers: cost.tiers } : {}),
 			};
 		}
 	}

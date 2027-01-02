@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Command Code usage
+
+- With a `commandcode` provider in `models.json`, its 5-hour, weekly and monthly credits are read every 15 minutes, saved with the other accounts and shown in the accounts table. It stays out of the rotation: a chat never fails over to it.
+
 ### Optional main-session quota failover and return
 
 - `mainModelPolicy` selects exact Anthropic and Codex models with separate thinking levels. An idle session can return to the primary after a fresh quota reading, even if it opened on the fallback. Manual choices take precedence. An optional OptChat profile distinguishes temporary wake switches from manual choices.

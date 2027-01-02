@@ -275,6 +275,7 @@ import {
 	fetchUsageSnapshot,
 	agyFailureReason,
 	agyQuotaHoldUntil,
+	fetchCommandCodeUsage,
 	formatAgyQuotaLine,
 	formatResetDuration,
 	formatUsageCompact,
@@ -4843,6 +4844,31 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		return agyQuotaFetch;
 	}
 
+	let lastCommandCodeAttemptAt = 0;
+
+	/** Command Code is only read: its key lives in models.json, outside the rotation, so failover never moves a chat to it. */
+	async function refreshCommandCodeUsage(ctx: any, force = false): Promise<void> {
+		const registry = ctx?.modelRegistry;
+		if (process.env.PI_OFFLINE === "1" || !registry?.getAll?.().some((model: any) => model.provider === "commandcode")) return;
+		const latest = Math.max(lastCommandCodeAttemptAt, usageByProvider.get("commandcode")?.fetchedAt ?? 0);
+		if (!force && Date.now() - latest < AGY_QUOTA_REFRESH_MS) return;
+		lastCommandCodeAttemptAt = Date.now();
+		try {
+			const key = await registry.getApiKeyForProvider("commandcode");
+			if (!key) return;
+			const snapshot = await fetchCommandCodeUsage(key);
+			if (sessionClosed) return;
+			usageByProvider.set("commandcode", snapshot);
+			const renews = snapshot.tertiary?.resetAt ?? 0;
+			if (snapshot.credits?.hasCredits === false && renews > Date.now()) exhaustedUntilByProvider.set("commandcode", renews);
+			else if (snapshot.credits?.hasCredits) exhaustedUntilByProvider.delete("commandcode");
+			usageTelemetryUnsaved = true;
+			persist();
+		} catch (error) {
+			logEvent("commandcode_usage_failed", { reason: error instanceof Error ? error.message : String(error) });
+		}
+	}
+
 	async function refreshRotationUsage(ctx: any, force = false) {
 		if (!config.showUsage) {
 			updateUsageStatus(ctx);
@@ -4861,6 +4887,7 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 		await Promise.all([
 			...providers.map((provider) => refreshUsage(ctx, provider, force)),
 			refreshAgyQuota(force),
+			refreshCommandCodeUsage(ctx, force),
 		]);
 		updateUsageStatus(ctx);
 	}
@@ -4968,7 +4995,11 @@ export default function piMultiAccount(pi: ExtensionAPI) {
 			];
 		});
 		const agySnapshot = usageByProvider.get("agy");
-		const agyLines = agySnapshot ? [formatAgyQuotaLine(agySnapshot, now)] : [];
+		const commandCode = usageByProvider.get("commandcode");
+		const agyLines = [
+			...(agySnapshot ? [formatAgyQuotaLine(agySnapshot, now)] : []),
+			...(commandCode ? [formatAgyQuotaLine(commandCode, now, "Command Code")] : []),
+		];
 		if (rows.length === 0) {
 			return [
 				"pi-multi-account accounts: no configured accounts in auth.json",
@@ -8611,6 +8642,7 @@ ${note}` : basePrompt;
 				await Promise.all([
 					...providers.map((provider) => refreshUsage(ctx, provider, true, true)),
 					refreshAgyQuota(true),
+					refreshCommandCodeUsage(ctx, true),
 				]);
 			}
 			ctx.ui.notify(renderAccountTable(ctx), "info");

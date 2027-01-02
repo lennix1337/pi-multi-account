@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export type UsageFamily = "codex" | "anthropic" | "ollama" | "cursor" | "qwen" | "kimi-coding" | "xai" | "zai-coding-cn" | "agy";
+export type UsageFamily = "codex" | "anthropic" | "ollama" | "cursor" | "qwen" | "kimi-coding" | "xai" | "zai-coding-cn" | "agy" | "commandcode";
 
 export type UsageWindow = {
 	usedPercent: number;
@@ -234,6 +234,53 @@ export function agyQuotaHoldUntil(snapshot: UsageSnapshot | undefined, now = Dat
 	return ends.length ? Math.max(...ends) : undefined;
 }
 
+const COMMAND_CODE_URL = "https://api.commandcode.ai/alpha/";
+
+/**
+ * Command Code's 5-hour and weekly credit caps, and the plan's monthly credits as the third window.
+ * A window that was not opened yet has no reset time: it runs its full length from the first call, so from now at the earliest.
+ * `credits.balance` is everything left to spend, bought and free credits included.
+ */
+export function parseCommandCodeUsage(billing: unknown, subscription: unknown, summary: unknown, fetchedAt = Date.now()): UsageSnapshot | undefined {
+	const credits = record(record(billing).credits);
+	const limits = record(record(billing).windowLimits);
+	const plan = record(record(subscription).data);
+	const window = (used: number | undefined, cap: number | undefined, resetAt: number | undefined, windowSeconds: number): UsageWindow | undefined =>
+		used === undefined || !cap || resetAt === undefined ? undefined : { usedPercent: percent((used / cap) * 100) ?? 0, resetAt, windowSeconds };
+	const capped = (value: unknown, windowSeconds: number) => {
+		const { used, cap, resetAt } = record(value);
+		return window(finiteNumber(used), finiteNumber(cap), epochMs(resetAt) ?? fetchedAt + windowSeconds * 1000, windowSeconds);
+	};
+	const primary = capped(limits.fiveHour, 18_000);
+	const secondary = capped(limits.weekly, 604_800);
+	const left = finiteNumber(credits.monthlyCredits);
+	const spent = finiteNumber(record(summary).totalMonthlyCredits);
+	const tertiary = window(spent, left === undefined || spent === undefined ? undefined : left + spent, epochMs(plan.currentPeriodEnd), 2_592_000);
+	if (!primary && !secondary && !tertiary) return undefined;
+	const balance = left === undefined ? undefined : left + (finiteNumber(credits.purchasedCredits) ?? 0) + (finiteNumber(credits.freeCredits) ?? 0);
+	return {
+		provider: "commandcode",
+		family: "commandcode",
+		fetchedAt,
+		plan: typeof plan.planId === "string" ? plan.planId : "subscription",
+		...(primary ? { primary } : {}),
+		...(secondary ? { secondary } : {}),
+		...(tertiary ? { tertiary } : {}),
+		...(balance === undefined ? {} : { credits: { hasCredits: balance > 0, balance: balance.toFixed(2) } }),
+	};
+}
+
+export async function fetchCommandCodeUsage(key: string, fetchImpl: typeof fetch = fetch): Promise<UsageSnapshot> {
+	const [billing, subscription, summary] = await Promise.all(["billing/credits", "billing/subscriptions", "usage/summary"].map(async (path) => {
+		const response = await fetchImpl(COMMAND_CODE_URL + path, { headers: { Authorization: `Bearer ${key}` }, redirect: "error", signal: AbortSignal.timeout(10_000) });
+		if (!response.ok) throw new UsageFetchError(`Command Code ${path} returned HTTP ${response.status}`, response.status);
+		return response.json();
+	}));
+	const snapshot = parseCommandCodeUsage(billing, subscription, summary);
+	if (!snapshot) throw new UsageFetchError("Command Code returned no usage windows");
+	return snapshot;
+}
+
 /** Failure reason for the agy quota log; a missing binary names the variable that fixes it. */
 export function agyFailureReason(error: unknown, configuredBin: string | undefined): string {
 	const message = error instanceof Error ? error.message : String(error);
@@ -241,7 +288,7 @@ export function agyFailureReason(error: unknown, configuredBin: string | undefin
 	return missing && !configuredBin ? `agy_not_found: set AGY_BIN to the agy launcher (${message})` : message;
 }
 
-export function formatAgyQuotaLine(snapshot: UsageSnapshot, now = Date.now()): string {
+export function formatAgyQuotaLine(snapshot: UsageSnapshot, now = Date.now(), name = "agy (Gemini)"): string {
 	const parts: string[] = [];
 	const resets: string[] = [];
 	if (snapshot.primary) {
@@ -252,8 +299,12 @@ export function formatAgyQuotaLine(snapshot: UsageSnapshot, now = Date.now()): s
 		parts.push(`7d ${Math.round(snapshot.secondary.usedPercent)}% used`);
 		resets.push(formatResetDuration(snapshot.secondary.resetAt, now));
 	}
-	if (parts.length === 0) return "agy (Gemini): unavailable";
-	return `agy (Gemini): ${parts.join(" · ")} (reset ${resets.join(" / ")})`;
+	if (snapshot.tertiary) {
+		parts.push(`month ${Math.round(snapshot.tertiary.usedPercent)}% used`);
+		resets.push(formatResetDuration(snapshot.tertiary.resetAt, now));
+	}
+	if (parts.length === 0) return `${name}: unavailable`;
+	return `${name}: ${parts.join(" · ")} (reset ${resets.join(" / ")})`;
 }
 
 function headerValue(headers: unknown, name: string): string | undefined {
